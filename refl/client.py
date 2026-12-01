@@ -189,14 +189,33 @@ class LlamaClient:
             raise ServerError("Unexpected /slots response")
         return slots
 
-    async def apply_template(self, messages, tools):
+    async def apply_template(self, messages, tools, *, model=None, template_kwargs=None):
         """Render messages with the server's chat template without running the model."""
-        data = await self._request("POST", "/apply-template", json={"messages": messages, "tools": tools},
-                                   timeout=30)
+        payload = {"messages": messages, "tools": tools}
+        if model is not None:
+            payload["model"] = model
+        if template_kwargs is not None:
+            payload["chat_template_kwargs"] = template_kwargs
+        data = await self._request("POST", "/apply-template", json=payload, timeout=30)
         prompt = data.get("prompt") if isinstance(data, dict) else None
         if not isinstance(prompt, str):
             raise ServerError("Unexpected /apply-template response")
         return prompt
+
+    async def has_thinking_switch(self, model):
+        """Whether the chat template renders thinking switched off unlike switched on, or None if that is unknown.
+
+        The server reads `enable_thinking` for /apply-template as it does for a completion, so no model request is
+        needed. Both values are named, because the server's own default can be either.
+        """
+        messages = [{"role": "system", "content": "Answer briefly."}, {"role": "user", "content": "Hi."}]
+        try:
+            on, off = [await self.apply_template(messages, [], model=model,
+                                                 template_kwargs={"enable_thinking": enabled})
+                       for enabled in (True, False)]
+        except ServerError:
+            return None
+        return on != off
 
     async def complete(self, model, messages, tools, max_tokens, *, response_format=None, temperature=0.0,
                        thinking=True, tool_choice=None, thinking_budget=None, reasoning_effort=None, session=None,

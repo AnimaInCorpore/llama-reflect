@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import contextlib
 import io
@@ -11,7 +12,7 @@ from unittest import mock
 
 from refl.client import ServerProperties
 from refl.engine import TurnLimitError
-from refl.main import _check_command, _check_fork_effort, _submit, _tolerant_output, main
+from refl.main import _check_command, _check_fork_effort, _check_thinking, _submit, _tolerant_output, main
 
 # Nothing listens on the discard port, so a test that reaches the server fails.
 _NO_SERVER = "http://127.0.0.1:9"
@@ -165,6 +166,40 @@ class MainTest(unittest.TestCase):
             "treats it like one of them or like its default.",
             "The chat template has no reasoning effort levels, so --fork-effort low has no effect.",
         ])
+
+    def test_thinking_settings_are_checked_against_the_template(self):
+        def warnings(switch, thinking="auto", budget=None, fork_budget=None):
+            asked = []
+
+            class Server:
+                async def has_thinking_switch(self, model):
+                    asked.append(model)
+                    return switch
+
+            args = argparse.Namespace(thinking=thinking, thinking_budget=budget, fork_thinking_budget=fork_budget)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                asyncio.run(_check_thinking(Server(), "inkling", args))
+            return errors.getvalue().splitlines(), asked
+
+        # The default settings need no look at the template, and neither do budgets that cannot cause a loop.
+        for settings in ({}, {"budget": 64}, {"budget": -1, "fork_budget": 4096}):
+            self.assertEqual(warnings(False, **settings), ([], []))
+        # A template with the switch, or one the server cannot render, gets no warning.
+        for switch in (True, None):
+            self.assertEqual(warnings(switch, "off"), ([], ["inkling"]))
+            self.assertEqual(warnings(switch, budget=0), ([], ["inkling"]))
+        self.assertEqual(warnings(False, "off", budget=0, fork_budget=0)[0], [
+            "The chat template has no thinking switch, so --thinking off has no effect: the model may think anyway, "
+            "and without a thinking budget."])
+        self.assertEqual(warnings(False, "main", budget=16, fork_budget=0)[0], [
+            "The chat template has no thinking switch, so --thinking main has no effect: the forks may think anyway, "
+            "and without a thinking budget.",
+            "The chat template has no thinking switch, so with --thinking-budget 16 the model may loop until "
+            "--max-tokens. Use at least 64 tokens, or the default."])
+        self.assertEqual(warnings(False, budget=0, fork_budget=63)[0], [
+            "The chat template has no thinking switch, so with --thinking-budget 0 and --fork-thinking-budget 63 the "
+            "model may loop until --max-tokens. Use at least 64 tokens, or the default."])
 
 if __name__ == "__main__":
     unittest.main()

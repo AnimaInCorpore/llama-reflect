@@ -22,6 +22,9 @@ _COMMANDS = _TREE_COMMANDS | {"/reflect", "/exit"}
 _SLASH_WORD = re.compile(r"/[A-Za-z][\w-]*")
 # MSYS2 rewrites a leading-slash argument such as /tree into C:/Program Files/Git/tree.
 _MSYS_COMMAND = re.compile(r"[A-Za-z]:[\\/](?:[^\n]*[\\/])?(tree|checkout|reflect|exit)(?:\s+[^\n]*)?")
+# A model whose template has no thinking switch may start a new thinking block each time the server ends one. With
+# Inkling-2-Mini, budgets of 0, 1, and 16 tokens made a short question loop until --max-tokens, while 64 answered.
+_MIN_SWITCHLESS_BUDGET = 64
 
 
 def _positive_int(value):
@@ -86,6 +89,24 @@ def _check_fork_effort(effort, properties):
     elif effort not in properties.effort_levels:
         _status(f"--fork-effort {effort} is not one of the chat template's levels ({levels}), so the template "
                 f"treats it like one of them or like its default.")
+
+
+async def _check_thinking(server, model, args):
+    """Warn about thinking settings that cannot work because the chat template has no thinking switch."""
+    budgets = " and ".join(f"{flag} {value}" for flag, value, used in (
+        ("--thinking-budget", args.thinking_budget, args.thinking != "off"),
+        ("--fork-thinking-budget", args.fork_thinking_budget, args.thinking == "auto"),
+    ) if used and value is not None and 0 <= value < _MIN_SWITCHLESS_BUDGET)
+    # With the default settings, there is nothing to warn about and no need to ask the server.
+    if (args.thinking == "auto" and not budgets) or await server.has_thinking_switch(model) is not False:
+        return
+    if args.thinking != "auto":
+        who = "the model" if args.thinking == "off" else "the forks"
+        _status(f"The chat template has no thinking switch, so --thinking {args.thinking} has no effect: {who} may "
+                f"think anyway, and without a thinking budget.")
+    if budgets:
+        _status(f"The chat template has no thinking switch, so with {budgets} the model may loop until --max-tokens. "
+                f"Use at least {_MIN_SWITCHLESS_BUDGET} tokens, or the default.")
 
 
 def _tolerant_output(stream):
@@ -202,6 +223,7 @@ async def _run(args):
     if properties.vision:
         _status("Image input: the model can look at images with view_image")
     _check_fork_effort(args.fork_effort, properties)
+    await _check_thinking(server, model, args)
 
     global _PANEL
     if not args.no_status and wanted(sys.stderr):

@@ -80,6 +80,24 @@ class ClientTest(unittest.TestCase):
                                                   ["minimal", "max"], vision=True))
         self.assertEqual(seen, [("/props", "qwen")])
 
+    def test_a_thinking_switch_shows_in_the_rendered_template(self):
+        seen = []
+
+        def handler(request, reads_switch):
+            seen.append((request.path, request.json["model"], request.json["chat_template_kwargs"]))
+            thinking = reads_switch and request.json["chat_template_kwargs"]["enable_thinking"]
+            return 200, {"prompt": "<user>Hi.<model>" + ("<think>" if thinking else "")}
+
+        for reads_switch in (True, False):
+            found = serve(lambda request: handler(request, reads_switch),
+                          lambda client: client.has_thinking_switch("qwen"))
+            self.assertIs(found, reads_switch)
+        self.assertEqual(seen[:2], [("/apply-template", "qwen", {"enable_thinking": True}),
+                                    ("/apply-template", "qwen", {"enable_thinking": False})])
+        # Basalt has no /apply-template, so nothing is known about its template.
+        self.assertIsNone(serve(lambda request: (404, {"error": "Not Found"}),
+                                lambda client: client.has_thinking_switch("qwen")))
+
     def test_a_router_without_the_model_reports_no_context_size(self):
         def handler(request):
             return 200, {"role": "router", "default_generation_settings": {"n_ctx": 0}}
