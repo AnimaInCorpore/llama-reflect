@@ -67,7 +67,7 @@ _CONTEXT_WARNING = re.compile(r"Context: [\d,]+ of [\d,]+ tokens in use")
 # The pipe through which mintty, the terminal of MSYS2 and Git Bash, connects a native program, such as
 # \msys-1888ae32e00d56aa-pty0-to-master. An ordinary pipe between two programs has another name.
 _MSYS_PTY = re.compile(r"(?:msys|cygwin)-[0-9a-f]+-pty\d+-(?:to|from)-master")
-_STATUS = ("Model:", "Workspace:", "Slots:", "Slot status", "Server ", "Context:", "Reasoning effort",
+_STATUS = ("Model:", "Fork model", "Workspace:", "Slots:", "Slot status", "Server ", "Context:", "Reasoning effort",
            "Image input", "Session:", "Latest earlier session", "Enter a task", "Conversation switched")
 
 

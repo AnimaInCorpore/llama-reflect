@@ -77,36 +77,78 @@ def _sibling(path):
     return resolved
 
 
-def _check_fork_effort(effort, properties):
+def _check_fork_effort(effort, properties, template="chat template"):
     """Stop on a level the chat template rejects, and warn about one that is not among its levels."""
     if effort is None or properties.effort_levels is None:
         return
     levels = ", ".join(properties.effort_levels)
     if effort in (properties.rejected_efforts or []):
-        raise ValueError(f"The chat template rejects --fork-effort {effort}. Its levels are {levels}.")
+        raise ValueError(f"The {template} rejects --fork-effort {effort}. Its levels are {levels}.")
     if not properties.effort_levels:
-        _status(f"The chat template has no reasoning effort levels, so --fork-effort {effort} has no effect.")
+        _status(f"The {template} has no reasoning effort levels, so --fork-effort {effort} has no effect.")
     elif effort not in properties.effort_levels:
-        _status(f"--fork-effort {effort} is not one of the chat template's levels ({levels}), so the template "
+        _status(f"--fork-effort {effort} is not one of the {template}'s levels ({levels}), so the template "
                 f"treats it like one of them or like its default.")
 
 
-async def _check_thinking(server, model, args):
-    """Warn about thinking settings that cannot work because the chat template has no thinking switch."""
-    budgets = " and ".join(f"{flag} {value}" for flag, value, used in (
-        ("--thinking-budget", args.thinking_budget, args.thinking != "off"),
-        ("--fork-thinking-budget", args.fork_thinking_budget, args.thinking == "auto"),
-    ) if used and value is not None and 0 <= value < _MIN_SWITCHLESS_BUDGET)
-    # With the default settings, there is nothing to warn about and no need to ask the server.
-    if (args.thinking == "auto" and not budgets) or await server.has_thinking_switch(model) is not False:
-        return
-    if args.thinking != "auto":
-        who = "the model" if args.thinking == "off" else "the forks"
-        _status(f"The chat template has no thinking switch, so --thinking {args.thinking} has no effect: {who} may "
-                f"think anyway, and without a thinking budget.")
-    if budgets:
-        _status(f"The chat template has no thinking switch, so with {budgets} the model may loop until --max-tokens. "
-                f"Use at least {_MIN_SWITCHLESS_BUDGET} tokens, or the default.")
+async def _check_thinking(server, model, args, fork_model=None):
+    """Warn about thinking settings that cannot work because a chat template has no thinking switch."""
+    def small(flag, value, used):
+        return f"{flag} {value}" if used and value is not None and 0 <= value < _MIN_SWITCHLESS_BUDGET else None
+
+    main_budget = small("--thinking-budget", args.thinking_budget, args.thinking != "off")
+    fork_budget = small("--fork-thinking-budget", args.fork_thinking_budget, args.thinking == "auto")
+    if fork_model in (None, model):
+        # --thinking off asks every request to skip thinking, and --thinking main only the forks.
+        checks = [(model, "chat template", args.thinking != "auto",
+                   "the model" if args.thinking == "off" else "the forks", [main_budget, fork_budget])]
+    else:
+        checks = [(model, "main model's chat template", args.thinking == "off", "the main branch", [main_budget]),
+                  (fork_model, "fork model's chat template", args.thinking != "auto", "the forks", [fork_budget])]
+    for name, template, mode, who, budgets in checks:
+        budgets = " and ".join(budget for budget in budgets if budget)
+        # With the default settings, there is nothing to warn about and no need to ask the server.
+        if not (mode or budgets) or await server.has_thinking_switch(name) is not False:
+            continue
+        if mode:
+            _status(f"The {template} has no thinking switch, so --thinking {args.thinking} has no effect: {who} "
+                    f"may think anyway, and without a thinking budget.")
+        if budgets:
+            _status(f"The {template} has no thinking switch, so with {budgets} the model may loop until "
+                    f"--max-tokens. Use at least {_MIN_SWITCHLESS_BUDGET} tokens, or the default.")
+
+
+async def _fork_setup(server, model, args, properties):
+    """Return the forks' model ID and its properties: --fork-model if it names another model, else the main one."""
+    fork_model = args.fork_model
+    if fork_model is None or fork_model == model:
+        return model, properties
+    # A single llama-server answers every request with its one model, whatever the request names. So a fork model
+    # it does not list would silently be the main model.
+    try:
+        listed = await server.models()
+    except ServerError as error:
+        _status(f"Model list unavailable ({error}), so --fork-model {fork_model} is used unchecked")
+    else:
+        if fork_model not in listed:
+            names = ", ".join(str(name) for name in listed) or "none"
+            raise ValueError(f"The server does not list --fork-model {fork_model}. Its models: {names}. Two models "
+                             f"need a server that serves both, such as llama-server in router mode.")
+    _status(f"Fork model: {fork_model}")
+    try:
+        fork_properties = await server.properties(fork_model)
+    except ServerError as error:
+        _status(f"Fork model properties unavailable ({error})")
+        return fork_model, ServerProperties()
+    size, main_size = fork_properties.context_size, properties.context_size
+    if size:
+        _status(f"Fork model context: {size:,} tokens per slot")
+    if size and main_size and size < main_size:
+        _status(f"The fork model holds fewer tokens of context than the main model's {main_size:,}, so reviewers that "
+                f"see the whole conversation get older messages shortened sooner.")
+    if properties.vision and not fork_properties.vision:
+        _status("The fork model has no image input, so the forks get a note in place of images.")
+    return fork_model, fork_properties
 
 
 def _tolerant_output(stream):
@@ -222,8 +264,10 @@ async def _run(args):
         _status(f"Reasoning effort levels: {', '.join(properties.effort_levels)}")
     if properties.vision:
         _status("Image input: the model can look at images with view_image")
-    _check_fork_effort(args.fork_effort, properties)
-    await _check_thinking(server, model, args)
+    fork_model, fork_properties = await _fork_setup(server, model, args, properties)
+    _check_fork_effort(args.fork_effort, fork_properties,
+                       "chat template" if fork_model == model else "fork model's chat template")
+    await _check_thinking(server, model, args, fork_model)
 
     global _PANEL
     if not args.no_status and wanted(sys.stderr):
@@ -236,6 +280,7 @@ async def _run(args):
                     thinking_budget=args.thinking_budget, fork_effort=args.fork_effort,
                     fork_thinking_budget=args.fork_thinking_budget,
                     context_size=properties.context_size, vision=properties.vision is True,
+                    fork_model=fork_model, fork_vision=fork_properties.vision is True,
                     on_progress=_PANEL.progress if _PANEL is not None else None)
     if args.prompt is not None:
         await _submit(engine, args.prompt)
@@ -266,6 +311,9 @@ def main(argv=None):
     parser.add_argument("--url", default=os.environ.get("LLAMA_BASE_URL", "http://localhost:8080"),
                         help="llama-server base URL (default: http://localhost:8080)")
     parser.add_argument("--model", help="model ID (default: first ID from /v1/models)")
+    parser.add_argument("--fork-model", metavar="ID",
+                        help="model ID for critics, verifiers, reviewers, and the moderator, on a server that serves "
+                             "several models, such as llama-server in router mode (default: --model)")
     parser.add_argument("--workspace", type=Path, default=Path.cwd(), help="workspace root (default: current directory)")
     parser.add_argument("--resume", metavar="SESSION_ID", help="continue a saved conversation in a new session")
     parser.add_argument("--bash", help="Bash executable (default: detect Bash)")

@@ -80,6 +80,13 @@ class ClientTest(unittest.TestCase):
                                                   ["minimal", "max"], vision=True))
         self.assertEqual(seen, [("/props", "qwen")])
 
+    def test_models_lists_every_model_a_router_serves(self):
+        listed = {"data": [{"id": "qwen38"}, {"id": "inkling2"}]}
+        self.assertEqual(serve(lambda request: (200, listed), lambda client: client.models()), ["qwen38", "inkling2"])
+        self.assertEqual(serve(lambda request: (200, listed), lambda client: client.default_model()), "qwen38")
+        with self.assertRaisesRegex(ServerError, "No model found"):
+            serve(lambda request: (200, {"data": []}), lambda client: client.default_model())
+
     def test_a_thinking_switch_shows_in_the_rendered_template(self):
         seen = []
 

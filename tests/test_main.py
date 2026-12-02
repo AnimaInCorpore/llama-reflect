@@ -10,9 +10,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from refl.client import ServerProperties
+from refl.client import ServerError, ServerProperties
 from refl.engine import TurnLimitError
-from refl.main import _check_command, _check_fork_effort, _check_thinking, _submit, _tolerant_output, main
+from refl.main import (_check_command, _check_fork_effort, _check_thinking, _fork_setup, _submit, _tolerant_output,
+                       main)
 
 # Nothing listens on the discard port, so a test that reaches the server fails.
 _NO_SERVER = "http://127.0.0.1:9"
@@ -200,6 +201,63 @@ class MainTest(unittest.TestCase):
         self.assertEqual(warnings(False, budget=0, fork_budget=63)[0], [
             "The chat template has no thinking switch, so with --thinking-budget 0 and --fork-thinking-budget 63 the "
             "model may loop until --max-tokens. Use at least 64 tokens, or the default."])
+
+    def test_with_a_fork_model_each_template_is_checked_for_its_own_settings(self):
+        asked = []
+
+        class Server:
+            async def has_thinking_switch(self, model):
+                asked.append(model)
+                return model == "inkling"
+
+        args = argparse.Namespace(thinking="main", thinking_budget=16, fork_thinking_budget=None)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            asyncio.run(_check_thinking(Server(), "inkling", args, "qwen"))
+        # The main model has the switch, so its small budget is fine. The fork model has none, so it may think.
+        self.assertEqual(asked, ["inkling", "qwen"])
+        self.assertEqual(errors.getvalue().splitlines(), [
+            "The fork model's chat template has no thinking switch, so --thinking main has no effect: the forks may "
+            "think anyway, and without a thinking budget."])
+
+    def test_a_fork_model_must_be_served(self):
+        class Server:
+            def __init__(self, listed):
+                self.listed = listed
+
+            async def models(self):
+                if self.listed is None:
+                    raise ServerError("/v1/models returned HTTP 404: Not Found")
+                return self.listed
+
+            async def properties(self, model):
+                return ServerProperties(context_size=32768, vision=False)
+
+        main_properties = ServerProperties(context_size=65536, vision=True)
+
+        def setup(listed, fork_model):
+            args = argparse.Namespace(fork_model=fork_model)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                result = asyncio.run(_fork_setup(Server(listed), "inkling2", args, main_properties))
+            return result, errors.getvalue().splitlines()
+
+        # Without --fork-model, or with the main model's ID, the forks use the main model.
+        for fork_model in (None, "inkling2"):
+            self.assertEqual(setup(["inkling2"], fork_model), (("inkling2", main_properties), []))
+        # A single llama-server lists only its own model, and would answer for it under any name.
+        with self.assertRaisesRegex(ValueError, "does not list --fork-model qwen38. Its models: inkling2. Two models"):
+            setup(["inkling2"], "qwen38")
+        (model, properties), lines = setup(["qwen38", "inkling2"], "qwen38")
+        self.assertEqual((model, properties.context_size), ("qwen38", 32768))
+        self.assertEqual(lines, [
+            "Fork model: qwen38",
+            "Fork model context: 32,768 tokens per slot",
+            "The fork model holds fewer tokens of context than the main model's 65,536, so reviewers that see the "
+            "whole conversation get older messages shortened sooner.",
+            "The fork model has no image input, so the forks get a note in place of images."])
+        self.assertEqual(setup(None, "qwen38")[1][0], "Model list unavailable (/v1/models returned HTTP 404: Not "
+                                                      "Found), so --fork-model qwen38 is used unchecked")
 
 if __name__ == "__main__":
     unittest.main()

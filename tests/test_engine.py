@@ -786,6 +786,24 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(any('"image": "data:image/png' in str(node.message.get("content"))
                             for node in engine.tree.nodes))
 
+    def test_forks_ask_the_fork_model(self):
+        (self.root / "square.png").write_bytes(png(8, 8))
+        claim = "<verify>square.png is red</verify>"
+        engine, server, _ = make_engine(self.root, [
+            call("view_image", path="square.png"), text(f"It is red. {claim}"),
+            call("read_file", path="status.txt"), verdict("supported", "status.txt line 1"), text("It is red."),
+        ], vision=True, fork_model="critic", fork_vision=False)
+        self.assertEqual(asyncio.run(engine.respond("What colour is square.png?")), "It is red.")
+        main = [request for request in server.requests if request["system"].startswith("You are Reflect, a coding")]
+        fork = [request for request in server.requests if request["system"].startswith("You are Reflect's read-only")]
+        self.assertTrue(main and fork)
+        self.assertEqual({request["model"] for request in main}, {"model"})
+        self.assertEqual({request["model"] for request in fork}, {"critic"})
+        self.assertIn("view_image", main[0]["tools"])
+        self.assertTrue(all("view_image" not in request["tools"] for request in fork))
+        # Each model's chat template is checked once, on its first request.
+        self.assertEqual(server.template_models, ["model", "critic"])
+
     def test_without_image_input_the_tool_is_not_offered(self):
         engine, server, _ = make_engine(self.root, [text("Done.")], forks=False)
         asyncio.run(engine.respond("hi"))

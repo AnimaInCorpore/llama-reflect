@@ -143,11 +143,18 @@ class LlamaClient:
         if not isinstance(data, dict) or data.get("status") != "ok":
             raise ServerError("Unexpected /health response. Check the llama-server URL.")
 
-    async def default_model(self):
+    async def models(self):
+        """The model IDs that /v1/models lists, in its order. A router lists each model it serves."""
         data = await self._request("GET", "/v1/models", timeout=5)
+        entries = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            raise ServerError("Unexpected /v1/models response")
+        return [entry.get("id") if isinstance(entry, dict) else None for entry in entries]
+
+    async def default_model(self):
         try:
-            model = data["data"][0]["id"]
-        except (KeyError, IndexError, TypeError) as error:
+            model = (await self.models())[0]
+        except IndexError as error:
             raise ServerError("No model found at /v1/models. Load a GGUF or pass --model.") from error
         if not isinstance(model, str) or not model:
             raise ServerError("Invalid model ID at /v1/models. Pass --model to select a model.")

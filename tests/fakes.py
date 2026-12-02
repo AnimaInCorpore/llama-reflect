@@ -27,9 +27,11 @@ class FakeServer:
         # /apply-template endpoint.
         self.moves_text = moves_text
         self.template_requests = 0
+        self.template_models = []
 
-    async def apply_template(self, messages, tools):
+    async def apply_template(self, messages, tools, *, model=None):
         self.template_requests += 1
+        self.template_models.append(model)
         if self.moves_text is None:
             raise ServerError("/apply-template returned HTTP 404: Not Found")
         parts, after = [], []
@@ -45,6 +47,7 @@ class FakeServer:
                        thinking=True, tool_choice=None, thinking_budget=None, reasoning_effort=None, session=None,
                        on_text=None):
         self.requests.append({
+            "model": model,
             "max_tokens": max_tokens,
             "system": messages[0]["content"],
             "messages": messages,
@@ -152,7 +155,7 @@ def reflection_route(ideas=None, statuses=None, status="supported", facts="a.txt
 
 def make_engine(root, replies, *, max_turns=20, forks=True, verification=True, thinking="auto", moves_text=False,
                 tokens=None, context_size=None, thinking_budget=None, fork_effort=None, vision=False, challenge=False, route=None, fork_thinking_budget=None,
-                on_progress=None, max_tokens=256):
+                on_progress=None, max_tokens=256, fork_model=None, fork_vision=None):
     """Without `challenge`, scripted replies need no answers for the critics."""
     events = []
     tree = ConversationTree(Path(root) / ".refl" / "sessions", SYSTEM_PROMPT)
@@ -161,5 +164,5 @@ def make_engine(root, replies, *, max_turns=20, forks=True, verification=True, t
                     forks=forks, verification=verification, thinking=thinking, context_size=context_size,
                     thinking_budget=thinking_budget, fork_effort=fork_effort, vision=vision, challenge=challenge,
                     fork_thinking_budget=fork_thinking_budget,
-                    on_progress=on_progress)
+                    on_progress=on_progress, fork_model=fork_model, fork_vision=fork_vision)
     return engine, server, events

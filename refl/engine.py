@@ -500,9 +500,13 @@ class Engine:
     def __init__(self, server, model, workspace, tree, max_turns, max_tokens, on_tool, *, forks=True,
                  verification=True, thinking="auto", thinking_budget=None, fork_effort=None, context_size=None,
                  vision=False, challenge=False, on_progress=None, fork_thinking_budget=None, mentor=False,
-                 fetcher=None, wise_guy=False, sibling=None):
+                 fetcher=None, wise_guy=False, sibling=None, fork_model=None, fork_vision=None):
         self.server = server
         self.model = model
+        # The model of critics, verifiers, reviewers, and the moderator, and whether it takes image input. A second
+        # model can see what the main one misses, and on a router, the main model keeps its cached conversation.
+        self.fork_model = fork_model or model
+        self.fork_vision = vision if fork_vision is None else fork_vision
         self.workspace = workspace
         self.tree = tree
         self.stalls = StallDetector(tree.reflection)
@@ -549,8 +553,9 @@ class Engine:
         # Whether a main-branch tool changed a file in the current task. A task without changes, such as a
         # question, uses its last request after a reflection for the answer instead of a smoke check.
         self.wrote_files = False
-        # Whether the chat template moves an assistant's text after its tool results. Checked on the first request.
-        self.split_text = None
+        # Whether each model's chat template moves an assistant's text after its tool results, by model ID.
+        # Checked on the model's first request.
+        self.split_text = {}
         # Tokens of context per server slot, if the server reports it, and how many warnings were shown.
         self.context_size = context_size
         self.context_warnings = 0
@@ -708,9 +713,10 @@ class Engine:
         budget = self.fork_thinking_budget if fork else self.thinking_budget
         if not fork and self.batch_name is None:
             self._progress(phase="Next step, thinking" if thinking else "Next step")
-        if self.split_text is None:
-            self.split_text = await self._template_moves_text()
-        if not self.vision:
+        model, vision = (self.fork_model, self.fork_vision) if fork else (self.model, self.vision)
+        if model not in self.split_text:
+            self.split_text[model] = await self._template_moves_text(model)
+        if not vision:
             tools = [tool for tool in tools if tool["function"]["name"] != "view_image"]
         # A request that does not fit gets a smaller reply, down to a quarter of --max-tokens, if the server counts
         # the reply against the context. Below that, the older messages are shortened, once for the main branch,
@@ -718,8 +724,8 @@ class Engine:
         raw, shortened, reply = without_old_thinking(messages), self.shortened, self.max_tokens
         floor = min(self.max_tokens, max(_MIN_REPLY, self.max_tokens // 4))
         while True:
-            sent = attach_images(shorten(raw, shortened), self.vision)
-            if self.split_text:
+            sent = attach_images(shorten(raw, shortened), vision)
+            if self.split_text[model]:
                 sent = split_text_and_calls(sent)
             limit = budget if reply == self.max_tokens else min(budget or reply, reply // 2)
             if not fork:
@@ -727,7 +733,7 @@ class Engine:
             try:
                 stream = self._stream_to_panel(actor or (None if fork else "Main branch"))
                 try:
-                    message, tokens = await self.server.complete(self.model, sent, tools, reply,
+                    message, tokens = await self.server.complete(model, sent, tools, reply,
                                                                  response_format=response_format,
                                                                  temperature=temperature, thinking=thinking,
                                                                  tool_choice=tool_choice,
@@ -792,10 +798,11 @@ class Engine:
             self.on_tool(f"Context: {tokens:,} of {room:,} tokens in use ({share:.0%}){reserve}. When it is full, "
                          f"Reflect gives replies less room and then shortens older messages.")
 
-    async def _template_moves_text(self):
-        """Check whether the server's chat template renders an assistant's text after its tool results."""
+    async def _template_moves_text(self, model):
+        """Check whether the model's chat template renders an assistant's text after its tool results."""
         try:
-            prompt = await self.server.apply_template(_TEMPLATE_PROBE, TOOLS)
+            # A router renders with the template of the model the request names.
+            prompt = await self.server.apply_template(_TEMPLATE_PROBE, TOOLS, model=model)
         except ServerError:
             return False
         result = prompt.find(_PROBE_RESULT)
