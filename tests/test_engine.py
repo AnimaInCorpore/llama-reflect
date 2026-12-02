@@ -132,6 +132,34 @@ class EngineTest(unittest.TestCase):
         self.assertIn("is in .refl/sessions/last-report.md. Read it first when the user asks to resume",
                       server.requests[1]["system"])
 
+    def test_the_prompt_names_earlier_notes_only_when_they_exist(self):
+        engine, server, _ = make_engine(self.root, [text("One."), text("Two."), text("Three.")])
+        asyncio.run(engine.respond("First."))
+        # An empty workspace has nothing to recall, so the prompt sends the model nowhere to look.
+        first = server.requests[0]["system"]
+        for mention in (".refl/strategies/", ".refl/sessions/", "project skills"):
+            self.assertNotIn(mention, first)
+        self.assertIn("skill under .refl/skills/", first)
+
+        # This session's own notes record work that its conversation already holds.
+        notes = self.root / ".refl" / "strategies"
+        notes.mkdir(parents=True)
+        (self.root / engine.strategy_path).write_text("# Strategy\n", encoding="utf-8")
+        asyncio.run(engine.respond("Second."))
+        second = server.requests[1]["system"]
+        self.assertNotIn(".refl/strategies/", second)
+        # The first turn left a report, so the session folder now holds earlier work.
+        self.assertIn("The session logs under .refl/sessions/ are large raw JSON.", second)
+
+        (notes / "earlier.md").write_text("# Strategy\n", encoding="utf-8")
+        skills = self.root / ".refl" / "skills"
+        skills.mkdir()
+        (skills / "run-tests.md").write_text("# Run tests\n", encoding="utf-8")
+        asyncio.run(engine.respond("Third."))
+        third = server.requests[2]["system"]
+        self.assertIn("read the notes under .refl/strategies/.", third)
+        self.assertIn('Read relevant project skills before investigating: [".refl/skills/run-tests.md"]', third)
+
     def test_forks_think_with_a_budget_of_their_own(self):
         engine, server, _ = make_engine(self.root, [text(_CLAIM), call("read_file", path="status.txt"), verdict(),
                                                     text("Done.")], thinking_budget=10000)

@@ -82,11 +82,9 @@ _VERIFICATION_INSTRUCTION = (
     "emit <verify>specific claim</verify> and wait for the verification verdict. "
 )
 _PROMPT_END = (
-    "Prefer existing tools for mechanical work and check the project skills for a relevant workflow. "
+    "Prefer existing tools for mechanical work. "
     "On the main branch, after confirming a reusable command or workflow, write or update a short Markdown "
     "skill under .refl/skills/ with when to use it and the command that worked. "
-    "To recall earlier work in this workspace, read the skills and the notes under .refl/strategies/ first. The "
-    "session logs under .refl/sessions/ are large raw JSON. "
     "When the task is complete, give a brief final answer."
 )
 SYSTEM_PROMPT = _PROMPT_START + _VERIFICATION_INSTRUCTION + _PROMPT_END
@@ -614,12 +612,24 @@ class Engine:
         count[1] += total
         self._progress(**{name: tuple(count)})
 
-    def _last_report_note(self):
-        """A note on the kept report of the latest turn, for the main branch's system prompt, or ""."""
-        if not (self.tree.path.parent / _LAST_REPORT).is_file():
-            return ""
-        return (f"\n\nThe answer that ended the latest turn in this workspace, possibly in an earlier session, is "
-                f"in .refl/sessions/{_LAST_REPORT}. Read it first when the user asks to resume or continue.")
+    def _earlier_work_note(self):
+        """Where notes on earlier work in this workspace are, for the main branch's system prompt, or "".
+
+        Only existing notes are named. A prompt that always named them sent the model looking through the .refl/
+        folder of an empty workspace, and in one run on into the log of its own session.
+        """
+        notes = []
+        if (self.tree.path.parent / _LAST_REPORT).is_file():
+            notes.append(f"The answer that ended the latest turn in this workspace, possibly in an earlier session, "
+                         f"is in .refl/sessions/{_LAST_REPORT}. Read it first when the user asks to resume or "
+                         f"continue.")
+        # This session's own strategy notes stay out. Its conversation holds that work, and naming them in the
+        # middle of a turn would change the system prompt, so the server would process the conversation again.
+        if any(path != self.strategy_path for path in self.workspace.strategy_paths()):
+            notes.append("To recall earlier work in this workspace, read the notes under .refl/strategies/.")
+        if notes:
+            notes.append("The session logs under .refl/sessions/ are large raw JSON.")
+        return "\n\n" + " ".join(notes) if notes else ""
 
     def _messages(self, leaf, *, system_prompt=None):
         messages = self.tree.messages(leaf)
@@ -636,7 +646,7 @@ class Engine:
         system = system_prompt or (SYSTEM_PROMPT if self.verification else _NO_VERIFY_PROMPT)
         system += "\n\n" + _PROJECT_WRITE_RULE + "\n\n" + _DEPENDENCY_RULE
         if system_prompt is None:
-            system += self._last_report_note()
+            system += self._earlier_work_note()
         guidance = self.workspace.project_guidance()
         if guidance:
             system += "\n\n" + guidance

@@ -236,6 +236,10 @@ class WorkspaceTools:
         return [path.relative_to(self.root).as_posix()
                 for path in sorted((self.root / ".refl" / "skills").glob("*.md")) if path.is_file()]
 
+    def strategy_paths(self):
+        return [path.relative_to(self.root).as_posix()
+                for path in sorted((self.root / ".refl" / "strategies").glob("*.md")) if path.is_file()]
+
     def top_level_entries(self, limit=40):
         """Names at the workspace root, with a trailing slash for directories, for reviewer summaries."""
         try:
