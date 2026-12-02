@@ -137,6 +137,37 @@ Without reflection, the model passed the tests at request 24 of 40. It had read 
 
 With reflection, the arm took 2.4 times as long and ended with an answer. It also ran the plan challenge, because the `Engine` class still defaulted to it while `refl` had made it opt-in. The challenge took 7 minutes, proved 2 findings, and the main branch followed both: it kept today's accepted range of 200 to 202 ticks and replaced a duplicated parse and a fixed `/50` rather than leaving them. Three reflections, of 3 minutes, 1 minute 50 seconds, and 1 minute 53 seconds, proved no idea, but not on their merits: Basalt does not enforce the response schema, every per-fact verdict came in a shape of the model's own, and Reflect read each one as invalid. The first reflection fired on 11 reads at the start while the task's test still failed, and the third on three edits of a document. All three are fixed now: the verdict shapes are read, the class defaults to no challenge, and document edits do not count as unchecked edits. One task and one run per arm say nothing about which arm is better.
 
+## LiveCodeBench benchmark
+
+The benchmarks above compare Reflect with and without its forks. `bench/livecodebench.py` also compares it with the model's own thinking, on code generation problems of LiveCodeBench. It reads one JSONL file of [livecodebench/code_generation_lite](https://huggingface.co/datasets/livecodebench/code_generation_lite), such as `test6.jsonl` (134 MB) with the 175 problems of release v6. Those date from January to April 2025, so a model trained later may know them.
+
+| Arm | Configuration |
+| --- | --- |
+| `plain` | One request without tools, with LiveCodeBench's generic prompt. The program is the last fenced code block of the reply. |
+| `linear` | Reflect's tool loop without forks, in an empty workspace. The model saves the program as `solution.py`. |
+| `reflect` | The same loop with strategic reflection, like `refl --no-verify`. |
+| `full` | Verification and reflection, like plain `refl`. |
+
+Comparing `plain` with `linear` shows what the tool loop adds, and comparing `linear` with `full` shows what the forks add. All arms get the same statement, the same thinking budget per main-branch request, and the same grading on the problem's public and hidden tests. A program that reads standard input must print the expected lines, where numbers count by value, and a method must return the expected value, each test within `--test-timeout` seconds. The totals per run differ: `plain` gets one reply of up to `--max-tokens`, while a Reflect arm can send many requests. Compare the completion tokens along with the pass counts. The scores are not comparable to LiveCodeBench's leaderboard, which uses its own runner and sampling settings. Grading runs the model's programs with your user permissions and without a sandbox, as Reflect runs its Bash commands.
+
+```text
+python bench/livecodebench.py --problems test6.jsonl --list
+python bench/livecodebench.py --url http://127.0.0.1:8080 --problems test6.jsonl --sample 10 --seed 1 --out RESULTS_DIR
+python bench/livecodebench.py --url http://127.0.0.1:8080 --problems test6.jsonl --ids 3776 --arms plain linear
+```
+
+By default, the medium and hard problems run with `plain`, `linear`, and `full`. A run with `--out` skips every problem and arm that the folder already holds, so an interrupted run can continue. Use a new folder after changing Reflect, the runner, or the server, because the old results stay in the comparison. The summary's totals count only the problems that every arm ran.
+
+A first pilot in December 2026 ran Inkling-2-Mini (UD-Q8_K_XL) on a single-slot `llama-server` b12893 at temperature 0, with 32,768 tokens per request, a thinking budget of 16,384, and 40 requests per run. It was stopped during its second problem, so only the first, the medium problem 3776, has a run of each arm. The three runs took 35 minutes.
+
+| Arm | Result | Seconds | Requests | Completion tokens |
+| --- | --- | --- | --- | --- |
+| `plain` | no valid result | 518 | 1 | 32,768 |
+| `linear` | all 42 tests pass | 462 | 8 | 26,152 |
+| `full` | all 42 tests pass | 1,120 | 10 | 66,670 |
+
+The `plain` reply reached the token limit, and the runner dropped its text, so it is unknown whether the reply held a program. The runner now keeps and grades such a reply. Without a valid `plain` result, the pilot does not show whether Reflect improves on the model's own thinking. No fork started in the `full` run, so its extra time was not spent on forks. Both Reflect runs also looked through the empty workspace's `.refl/` folder, as the system prompt of that version told them to. The prompt now names those notes only when they exist.
+
 ## Larger study
 
 ### Benchmark sequence
