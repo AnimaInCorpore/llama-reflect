@@ -1434,7 +1434,8 @@ async def respond_after_stall(engine, task, max_turns, heat=0, roles=None):
         engine.requests_left = None
 
 
-async def run_arm(task, arm, workspace, args):
+async def run_arm(task, arm, workspace, args, fork_model=None):
+    """Run the task under one arm. `fork_model` names another model for the forks, as refl --fork-model does."""
     materialize(task, workspace)
     requests = []
 
@@ -1450,6 +1451,7 @@ async def run_arm(task, arm, workspace, args):
         timings = data.get("timings") or {}
         requests.append({
             "branch": _branch(payload["messages"][0]["content"]),
+            "model": payload.get("model"),
             "status": response.status,
             "seconds": round(response.seconds, 2),
             "prompt_tokens": usage.get("prompt_tokens"),
@@ -1469,7 +1471,7 @@ async def run_arm(task, arm, workspace, args):
     engine = Engine(server, model, WorkspaceTools(workspace), tree, args.max_turns, args.max_tokens,
                     lambda text: events.append([round(time.monotonic() - started, 1), text]), **ARMS[arm],
                     thinking=args.thinking, thinking_budget=args.thinking_budget,
-                    fork_effort=args.fork_effort, context_size=context_size)
+                    fork_effort=args.fork_effort, context_size=context_size, fork_model=fork_model)
     answer = None
     work = (respond_after_stall(engine, task, args.max_turns, args.heat, args.roles) if args.seeded
             else engine.respond(task.prompt))
@@ -1499,6 +1501,7 @@ async def run_arm(task, arm, workspace, args):
         "thinking": args.thinking,
         "thinking_budget": engine.thinking_budget,
         "fork_effort": engine.fork_effort,
+        "fork_model": engine.fork_model,
         "passed": passed,
         "check": detail,
         "outcome": outcome,

@@ -1,10 +1,16 @@
+import asyncio
 import base64
+import contextlib
+import io
 import json
 import pickle
 import sys
+import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
 
@@ -85,6 +91,40 @@ class LiveCodeBenchTest(unittest.TestCase):
         answer = "First try:\n```python\na = 1\n```\nBetter:\n```python\nb = 2\nprint(b)\n```\nDone."
         self.assertEqual(livecodebench.extract_code(answer), "b = 2\nprint(b)")
         self.assertEqual(livecodebench.extract_code("No program."), "")
+
+    def test_fork_arms_run_their_base_arm_with_the_fork_model(self):
+        calls = []
+
+        async def run_arm(task, arm, workspace, args, fork_model=None):
+            calls.append((arm, fork_model))
+            return {"task": task.name, "arm": arm, "passed": True, "check": "x", "requests": {"main": 1},
+                    "seconds": 1, "completion_tokens": 1, "trajectory": {"reflection_details": []}}
+
+        async def served(server, model, fork_model):
+            calls.append(("checked", fork_model))
+
+        task = problem(_STDIN)
+        with tempfile.TemporaryDirectory() as out, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(livecodebench, "run_arm", run_arm), \
+                mock.patch.object(livecodebench, "check_fork_model", served):
+            args = SimpleNamespace(out=out, arms=["full", "full-fork"], fork_model="qwen38", test_timeout=6,
+                                   url="http://127.0.0.1:9", model="inkling2")
+            asyncio.run(livecodebench.run(args, [task], {"p1": task}))
+            stored = json.loads((Path(out) / "results.json").read_text(encoding="utf-8"))
+        self.assertEqual(calls, [("checked", "qwen38"), ("full", None), ("full", "qwen38")])
+        self.assertEqual([run["arm"] for run in stored], ["full", "full-fork"])
+
+    def test_the_fork_model_must_be_another_served_model(self):
+        class Server:
+            async def models(self):
+                return ["qwen38", "inkling2"]
+
+        asyncio.run(livecodebench.check_fork_model(Server(), "inkling2", "qwen38"))
+        with self.assertRaisesRegex(SystemExit, "does not list --fork-model gemma. Its models: qwen38, inkling2"):
+            asyncio.run(livecodebench.check_fork_model(Server(), "inkling2", "gemma"))
+        # Without --model, the main model is the first one listed.
+        with self.assertRaisesRegex(SystemExit, "--fork-model qwen38 is the main model"):
+            asyncio.run(livecodebench.check_fork_model(Server(), None, "qwen38"))
 
     def test_the_summary_compares_the_same_problems(self):
         problems = {"p1": problem(_STDIN), "p2": problem(_STDIN, name="p2", difficulty="hard")}

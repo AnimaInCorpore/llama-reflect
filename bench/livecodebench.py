@@ -7,10 +7,13 @@ such as test6.jsonl, the 175 problems of release v6. Each problem runs under eac
   linear   Reflect's tool loop without forks, like `refl --linear`
   reflect  the tool loop with strategic reflection, like `refl --no-verify`
   full     the tool loop with verification and reflection, like plain `refl`
+  reflect-fork, full-fork
+           `reflect` and `full` with the forks on --fork-model, like `refl --fork-model`
 
 `plain` is what the model does alone. `linear` adds the tools, so the model can run its program against the
 examples of the statement and repair it. `reflect` and `full` add Reflect's forks. Comparing `plain` with
-`linear` shows what the tool loop adds, and `linear` with `full` what the forks add.
+`linear` shows what the tool loop adds, and `linear` with `full` what the forks add. Comparing `full` with
+`full-fork` shows what a second model adds to the forks, on a server that serves both, such as a router.
 
 All arms get the same statement, the same thinking budget per request, and the same grading: the public and
 hidden tests of the problem, each within --test-timeout, compared as LiveCodeBench's grader compares them.
@@ -21,6 +24,8 @@ comparable to LiveCodeBench's leaderboard, which grades with its own runner and 
     python bench/livecodebench.py --problems test6.jsonl --difficulty medium hard --sample 20 --seed 1
     python bench/livecodebench.py --problems test6.jsonl --ids abc387_f 3708 --arms plain full
     python bench/livecodebench.py --problems test6.jsonl --sample 20 --out RESULTS_DIR
+    python bench/livecodebench.py --problems test6.jsonl --sample 10 --model inkling2 --fork-model qwen38 \
+        --arms full full-fork
 
 A run with --out continues an earlier one: it skips every problem and arm that RESULTS_DIR already holds.
 """
@@ -50,6 +55,8 @@ from refl.engine import default_thinking_budget  # noqa: E402
 from refl.transport import HttpClient  # noqa: E402
 
 PLAIN = "plain"
+# Arms that run another arm with the forks on --fork-model.
+FORK_ARMS = {"reflect-fork": "reflect", "full-fork": "full"}
 DIFFICULTIES = ("easy", "medium", "hard")
 SOLUTION = "solution.py"
 
@@ -234,7 +241,7 @@ async def run_plain(problem, workspace, args):
         # text. LiveCodeBench grades such a reply too, if it holds a whole program.
         choice = (data.get("choices") or [{}])[0]
         reply.update(choice.get("message") or {}, finish=choice.get("finish_reason"))
-        log.append({"branch": "main", "status": response.status, "seconds": round(response.seconds, 2),
+        log.append({"branch": "main", "model": payload.get("model"), "status": response.status, "seconds": round(response.seconds, 2),
                     "prompt_tokens": usage.get("prompt_tokens"), "prompt_tokens_processed": timings.get("prompt_n"),
                     "completion_tokens": usage.get("completion_tokens")})
 
@@ -269,6 +276,22 @@ async def run_plain(problem, workspace, args):
         "trajectory": {"first_stall": None, "reflection_details": []}, "workspace": str(workspace),
         "request_log": log,
     }
+
+
+async def check_fork_model(server, model, fork_model):
+    """Stop unless the server serves the fork model as a model other than the main one.
+
+    A single llama-server answers with its one model whatever a request names, so a fork arm would silently
+    repeat its base arm.
+    """
+    listed = await server.models()
+    model = model or (listed[0] if listed else None)
+    if fork_model not in listed:
+        names = ", ".join(str(name) for name in listed) or "none"
+        raise SystemExit(f"The server does not list --fork-model {fork_model}. Its models: {names}.")
+    if fork_model == model:
+        raise SystemExit(f"--fork-model {fork_model} is the main model, so the fork arms would repeat their base "
+                         f"arms. Pass --model to name the main model.")
 
 
 def select(args, problems):
@@ -323,6 +346,9 @@ def summarize(results, arms, problems):
 async def run(args, selected, problems):
     out = Path(args.out) if args.out else Path(tempfile.gettempdir()) / "refl-livecodebench" / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    if args.fork_model:
+        await check_fork_model(LlamaClient(HttpClient(args.url, headers=api_headers(), timeout=30)), args.model,
+                               args.fork_model)
     out.mkdir(parents=True, exist_ok=True)
     store = out / "results.json"
     results = json.loads(store.read_text(encoding="utf-8")) if store.is_file() else []
@@ -341,7 +367,9 @@ async def run(args, selected, problems):
                 result = await run_plain(problem, workspace, args)
             else:
                 with task_env(task):
-                    result = await run_arm(task, arm, workspace, args)
+                    result = await run_arm(task, FORK_ARMS.get(arm, arm), workspace, args,
+                                           fork_model=args.fork_model if arm in FORK_ARMS else None)
+                result["arm"] = arm
             result["repeat"] = 1
             results.append(result)
             print(f"  {'PASS' if result['passed'] else 'FAIL'} {result['check'][:80]} in {result['seconds']} s, "
@@ -358,12 +386,15 @@ def main():
     parser.add_argument("--problems", required=True, help="a JSONL file of code_generation_lite, such as test6.jsonl")
     parser.add_argument("--url", default=os.environ.get("LLAMA_BASE_URL", "http://127.0.0.1:8080"))
     parser.add_argument("--model", help="model ID (default: first ID from /v1/models)")
+    parser.add_argument("--fork-model", metavar="ID",
+                        help="model ID for the forks of the reflect-fork and full-fork arms, on a server that serves "
+                             "several models, such as llama-server in router mode")
     parser.add_argument("--ids", nargs="+", help="problem IDs (default: all of --difficulty, or --sample)")
     parser.add_argument("--difficulty", nargs="+", choices=DIFFICULTIES, default=["medium", "hard"],
                         help="difficulties to draw from (default: medium hard)")
     parser.add_argument("--sample", type=int, help="run a fixed random sample of this many problems")
     parser.add_argument("--seed", type=int, default=1, help="seed for --sample (default: 1)")
-    parser.add_argument("--arms", nargs="+", choices=[PLAIN, *ARMS], default=[PLAIN, "linear", "full"])
+    parser.add_argument("--arms", nargs="+", choices=[PLAIN, *ARMS, *FORK_ARMS], default=[PLAIN, "linear", "full"])
     parser.add_argument("--max-turns", type=int, default=40, help="request budget per Reflect run (default: 40)")
     parser.add_argument("--max-tokens", type=int, default=32768, help="output tokens per request (default: 32768)")
     parser.add_argument("--timeout", type=int, default=1200, help="seconds per model request (default: 1200)")
@@ -379,6 +410,11 @@ def main():
                                       "under the system temp directory)")
     parser.add_argument("--list", action="store_true", help="list the selected problems only")
     args = parser.parse_args()
+    fork_arms = [arm for arm in args.arms if arm in FORK_ARMS]
+    if fork_arms and not args.fork_model:
+        parser.error(f"the {' and '.join(fork_arms)} arm{'s need' if len(fork_arms) > 1 else ' needs'} --fork-model")
+    if args.fork_model and not fork_arms:
+        parser.error("--fork-model applies to the reflect-fork and full-fork arms only, so add one of them to --arms")
     # run_arm also serves the reflection benchmark's seeded mode, which this adapter does not use.
     args.seeded, args.heat, args.roles = False, 0, None
     problems = load_problems(args.problems)
