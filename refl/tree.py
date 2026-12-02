@@ -33,6 +33,9 @@ class ConversationTree:
         self.nodes = []
         self.head = None
         self.reflection = {"delay": 0, "remaining": 0}
+        # Each compaction: the head at the time, the first node that stayed as it was, and the summary that
+        # stands for the messages before it.
+        self.compactions = []
         if resume is None:
             self.append({"role": "system", "content": system_prompt})
         else:
@@ -56,6 +59,11 @@ class ConversationTree:
                 raise ValueError("Invalid reflection pacing")
             if type(head) is not int or not 0 <= head < len(nodes):
                 raise ValueError("Invalid conversation head")
+            compactions = data.get("compactions", [])
+            for entry in compactions:
+                if not (all(type(entry[key]) is int and 0 < entry[key] < len(nodes) for key in ("at", "keep"))
+                        and isinstance(entry["summary"], str)):
+                    raise ValueError("Invalid compaction")
             for index, node in enumerate(nodes):
                 parent = node.parent_id
                 if (type(node.id) is not int or node.id != index or not isinstance(node.message, dict)
@@ -70,7 +78,7 @@ class ConversationTree:
                     raise ValueError("Invalid parent link")
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"Invalid session {session_id}: {error}") from error
-        self.nodes, self.head = nodes, head
+        self.nodes, self.head, self.compactions = nodes, head, compactions
         self.reflection.update(delay=delay, remaining=remaining)
 
     def append(self, message, *, parent_id=None, branch_type="main"):
@@ -92,6 +100,42 @@ class ConversationTree:
                 break
             leaf = node.parent_id
         return list(reversed(path))
+
+    def path_ids(self, leaf):
+        """The IDs of the nodes from the root down to `leaf`."""
+        ids = []
+        while leaf is not None:
+            ids.append(leaf)
+            leaf = self.nodes[leaf].parent_id
+        return list(reversed(ids))
+
+    def compaction(self, leaf):
+        """The latest compaction that applies to the path down to `leaf`, or None."""
+        ids = set(self.path_ids(leaf))
+        return next((entry for entry in reversed(self.compactions)
+                     if entry["at"] in ids and entry["keep"] in ids), None)
+
+    def compact(self, keep, summary):
+        """Let `summary` stand for the messages before node `keep`, from the current head on."""
+        self.compactions.append({"at": self.head, "keep": keep, "summary": summary})
+
+    def view(self, leaf, *, note=""):
+        """The nodes to send for the path down to `leaf`, as (message, branch type). After a compaction, the system
+        prompt, the summary with `note`, and the messages from the kept node on. The summary joins a user message
+        that follows it, because some chat templates take no two in a row."""
+        ids = self.path_ids(leaf)
+        entries = [(self.nodes[node].message, self.nodes[node].branch_type) for node in ids]
+        compaction = self.compaction(leaf)
+        if compaction is None:
+            return entries
+        kept = entries[ids.index(compaction["keep"]):]
+        summary = f"{compaction['summary']}\n\n{note}".rstrip()
+        first, branch = kept[0]
+        if first["role"] == "user" and isinstance(first.get("content"), str):
+            kept[0] = ({**first, "content": f"{summary}\n\n{first['content']}"}, branch)
+        else:
+            kept.insert(0, ({"role": "user", "content": summary}, "main"))
+        return [entries[0], *kept]
 
     def checkout(self, node_id):
         if type(node_id) is not int or not 0 <= node_id < len(self.nodes):
@@ -144,6 +188,8 @@ class ConversationTree:
             "reflection": self.reflection,
             "nodes": [asdict(node) for node in self.nodes],
         }
+        if self.compactions:
+            data["compactions"] = self.compactions
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(

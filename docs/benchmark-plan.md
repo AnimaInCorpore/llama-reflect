@@ -192,7 +192,7 @@ Pin the Reflect revision, GGUF hash and quantization, llama.cpp build, chat temp
 
 Use the same server slot configuration for the primary comparison. The linear arm issues one request at a time and the other arms can fill multiple slots. Verify the actual context allowance per slot on the selected build. A separate timing run can compare a one-slot deployment with a multi-slot deployment. If the combined setup helps, use smaller follow-up runs with one type of fork enabled or with forks executed serially to identify what contributed. [llama.cpp server options](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
 
-Set a common wall-clock deadline per task. Record main-loop limits and total model use across **all** branches. A later equal-token comparison can cap aggregate generated tokens, including the forks, to measure how the same inference budget is spent.
+Set a common wall-clock deadline per task. Record main-loop limits and total model use across **all** branches. The engine now defaults to a hard cap of 80 completion attempts per task, including fork work, retries, and final reports; the CLI exposes it as `--max-requests`. Record that cap with the existing main-loop and batch limits when comparing runs, since older results predate it. This caps requests, not aggregate tokens or elapsed time. A later equal-token comparison can cap aggregate generated tokens, including the forks, to measure how the same inference budget is spent.
 
 ### What to record
 

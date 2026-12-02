@@ -10,18 +10,22 @@ from . import style
 from .statusbar import StatusBar, wanted
 from .client import LlamaClient, ServerError, ServerProperties
 from .transport import HttpClient
+from .context import FORK_HISTORY
 from .engine import THINKING_MODES, Engine, SYSTEM_PROMPT, TurnLimitError
 from .tools import WorkspaceTools
 from .tree import ConversationTree
+from .webview import DEFAULT_PORT, WebView
 
 
 # The live status panel of the running task, if the terminal has room for one.
 _PANEL = None
+# The web page of the run, with --web.
+_WEB = None
 _TREE_COMMANDS = {"/tree", "/checkout"}
-_COMMANDS = _TREE_COMMANDS | {"/reflect", "/exit"}
+_COMMANDS = _TREE_COMMANDS | {"/reflect", "/compact", "/remember", "/exit"}
 _SLASH_WORD = re.compile(r"/[A-Za-z][\w-]*")
 # MSYS2 rewrites a leading-slash argument such as /tree into C:/Program Files/Git/tree.
-_MSYS_COMMAND = re.compile(r"[A-Za-z]:[\\/](?:[^\n]*[\\/])?(tree|checkout|reflect|exit)(?:\s+[^\n]*)?")
+_MSYS_COMMAND = re.compile(r"[A-Za-z]:[\\/](?:[^\n]*[\\/])?(tree|checkout|reflect|compact|remember|exit)(?:\s+[^\n]*)?")
 # A model whose template has no thinking switch may start a new thinking block each time the server ends one. With
 # Inkling-2-Mini, budgets of 0, 1, and 16 tokens made a short question loop until --max-tokens, while 64 answered.
 _MIN_SWITCHLESS_BUDGET = 64
@@ -41,7 +45,16 @@ def _thinking_budget(value):
     return number
 
 
+def _port(value):
+    number = int(value)
+    if not 0 <= number <= 65535:
+        raise argparse.ArgumentTypeError("expected a port from 0 to 65535")
+    return number
+
+
 def _status(message):
+    if _WEB is not None:
+        _WEB.message(message)
     if not style.show_details and style.is_detail(message):
         return
     text = style.err.event(message if style.show_details else style.brief(message))
@@ -51,12 +64,27 @@ def _status(message):
         print(text, file=sys.stderr, flush=True)
 
 
+def _event(message):
+    """Print one of the engine's messages. While the web view shows them all, the terminal keeps only those for
+    the user, unless --verbose asks for the rest."""
+    if _WEB is None or style.show_details or style.is_for_user(message):
+        _status(message)
+    else:
+        _WEB.message(message)
+
+
+async def _slot_stats(server, *models):
+    groups = await asyncio.gather(*(server.slot_stats(model) for model in dict.fromkeys(models)))
+    return [slot for group in groups for slot in group]
+
+
 async def _with_panel(engine, work):
     """Run `work` with the live status panel, which polls the server's /slots for the model's pace."""
     if _PANEL is None:
         return await work
     _PANEL.start()
-    poller = asyncio.create_task(_PANEL.poll(engine.server.slot_stats))
+    poller = asyncio.create_task(_PANEL.poll(
+        lambda: _slot_stats(engine.server, engine.model, engine.fork_model)))
     try:
         return await work
     finally:
@@ -160,7 +188,8 @@ def _tolerant_output(stream):
 
 def _check_command(command, argument):
     if not argument and command not in _COMMANDS and _SLASH_WORD.fullmatch(command):
-        raise ValueError(f"Unknown command {command}. Use /reflect, /tree, /checkout <node_id>, or /exit.")
+        raise ValueError(f"Unknown command {command}. Use /reflect, /compact, /remember <lesson>, /tree, "
+                         f"/checkout <node_id>, or /exit.")
 
 
 def _open_tree(root, resume, *, persist=True):
@@ -196,6 +225,21 @@ def _tree_command(tree, command, argument):
     _status(f"Conversation switched to node {node_id}. The next task uses the current workspace files.")
 
 
+async def _task(engine, prompt, work):
+    """Run one task with the status panel, and mark where it starts and ends on the web view."""
+    if _WEB is not None:
+        _WEB.task(prompt)
+    try:
+        result = await _with_panel(engine, work)
+    except BaseException as error:
+        if _WEB is not None:
+            _WEB.finished(str(error) or "interrupted")
+        raise
+    if _WEB is not None:
+        _WEB.finished()
+    return result
+
+
 async def _submit(engine, prompt):
     command, argument = _split_prompt(prompt)
     _check_command(command, argument)
@@ -206,12 +250,21 @@ async def _submit(engine, prompt):
     elif command == "/reflect":
         if argument:
             raise ValueError("Usage: /reflect")
-        await _with_panel(engine, engine.reflect())
+        await _task(engine, prompt, engine.reflect())
+    elif command == "/compact":
+        if argument:
+            raise ValueError("Usage: /compact")
+        await _task(engine, prompt, engine.compact())
+    elif command == "/remember":
+        if not argument:
+            raise ValueError("Usage: /remember <lesson>")
+        if "error" in (result := engine.remember(argument)):
+            raise ValueError(result["error"])
     elif command == "/exit":
         raise ValueError("Usage: /exit")
     else:
         try:
-            print(style.out.answer(await _with_panel(engine, engine.respond(prompt))), flush=True)
+            print(style.out.answer(await _task(engine, prompt, engine.respond(prompt))), flush=True)
         except TurnLimitError as error:
             if error.report:
                 print(style.out.answer(error.report), flush=True)
@@ -246,11 +299,6 @@ async def _run(args):
     model = args.model or await server.default_model()
     _status(f"Model: {model}\nWorkspace: {root}")
     try:
-        slots, busy = await server.slots()
-        _status(f"Slots: {busy}/{slots} busy")
-    except ServerError as error:
-        _status(f"Slot status unavailable ({error})")
-    try:
         properties = await server.properties(model)
     except ServerError as error:
         properties = ServerProperties()
@@ -265,15 +313,47 @@ async def _run(args):
     if properties.vision:
         _status("Image input: the model can look at images with view_image")
     fork_model, fork_properties = await _fork_setup(server, model, args, properties)
+    try:
+        slots = await _slot_stats(server, model, fork_model)
+        busy = sum(slot.get("is_processing") is True for slot in slots)
+        _status(f"Slots: {busy}/{len(slots)} busy")
+    except ServerError as error:
+        _status(f"Slot status unavailable ({error})")
     _check_fork_effort(args.fork_effort, fork_properties,
                        "chat template" if fork_model == model else "fork model's chat template")
     await _check_thinking(server, model, args, fork_model)
 
-    global _PANEL
+    global _PANEL, _WEB
+    web = args.web or args.web_port is not None
     if not args.no_status and wanted(sys.stderr):
-        _PANEL = StatusBar(sys.stderr, True, styled=style.err.enabled)
-    tree = _open_tree(root, args.resume)
-    engine = Engine(server, model, workspace, tree, args.max_turns, args.max_tokens, _status,
+        _PANEL = StatusBar(sys.stderr, True, styled=style.err.enabled, brief=web and not args.verbose)
+    if web:
+        _WEB = WebView(args.web_port)
+        _status(f"Web view: {_WEB.url}")
+    try:
+        await _converse(args, server, model, workspace, properties, fork_model, fork_properties)
+    finally:
+        if _WEB is not None:
+            _WEB.close()
+            _WEB = None
+
+
+async def _converse(args, server, model, workspace, properties, fork_model, fork_properties):
+    """Run the prompt, or the interactive loop, in a new or resumed session."""
+    tree = _open_tree(workspace.root, args.resume)
+    if _WEB is not None:
+        context = {name: size for name, size in ((model, properties.context_size),
+                                                  (fork_model, fork_properties.context_size)) if size}
+        _WEB.describe(model=model, fork_model=fork_model, workspace=str(workspace.root), session=tree.path.stem,
+                      context=context, max_turns=args.max_turns, max_requests=args.max_requests)
+    progress = [report for report in (_PANEL and _PANEL.progress, _WEB and _WEB.progress) if report]
+
+    def on_progress(**fields):
+        for report in progress:
+            report(**dict(fields))
+
+    engine = Engine(server, model, workspace, tree, args.max_turns, args.max_tokens, _event,
+                    max_requests=args.max_requests,
                     forks=not args.linear, verification=not args.no_verify, challenge=args.challenge,
                     mentor=args.mentor, wise_guy=args.wise_guy, sibling=args.sibling,
                     thinking=args.thinking,
@@ -281,14 +361,16 @@ async def _run(args):
                     fork_thinking_budget=args.fork_thinking_budget,
                     context_size=properties.context_size, vision=properties.vision is True,
                     fork_model=fork_model, fork_vision=fork_properties.vision is True,
-                    on_progress=_PANEL.progress if _PANEL is not None else None)
+                    on_progress=on_progress if progress else None, watch=_WEB,
+                    compact=not args.no_compact, fork_context_size=fork_properties.context_size,
+                    fork_history=args.fork_history if args.fork_history >= 0 else None, learn=not args.no_lessons)
     if args.prompt is not None:
         await _submit(engine, args.prompt)
         return
 
     interactive = sys.stdin.isatty()
     if interactive:
-        _status("Enter a task or use /reflect, /tree, /checkout <node_id>, or /exit.")
+        _status("Enter a task or use /reflect, /compact, /remember <lesson>, /tree, /checkout <node_id>, or /exit.")
     while True:
         try:
             prompt = input("refl> " if interactive else "").strip()
@@ -342,6 +424,9 @@ def main(argv=None):
                              "challenge and reflection have budgets of their own (default: 40)")
     parser.add_argument("--max-tokens", type=_positive_int, default=32768,
                         help="output tokens per completion, thinking included (default: 32768)")
+    parser.add_argument("--max-requests", type=_positive_int, default=80,
+                        help="total completion requests per prompt across all branches, including retries and "
+                             "final reports (default: 80)")
     parser.add_argument("--thinking-budget", type=_thinking_budget, metavar="N",
                         help="thinking tokens per request before the server ends the thinking block; -1 sets no "
                              "limit (default: half of --max-tokens)")
@@ -353,6 +438,20 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true",
                         help="show every step of the checks, the plan challenge, and reflection, not only their "
                              "summary lines")
+    parser.add_argument("--no-compact", action="store_true",
+                        help="never sum up the older steps as the context fills; only shorten them when a request "
+                             "no longer fits")
+    parser.add_argument("--fork-history", type=_thinking_budget, default=FORK_HISTORY, metavar="TOKENS",
+                        help="older conversation that critics, verifiers, and reviewers get whole; beyond it they "
+                             "get one line per older step and the diary (default: %(default)s; -1 for all of it)")
+    parser.add_argument("--no-lessons", action="store_true",
+                        help="neither record lessons from you in .refl/lessons/ nor give them to the model")
+    parser.add_argument("--web", action="store_true",
+                        help="show the main task and each fork's thinking on a web page on this computer while "
+                             "refl runs, and keep the terminal to messages for you and one status line")
+    parser.add_argument("--web-port", type=_port, metavar="PORT",
+                        help=f"port of that page, which implies --web (default: {DEFAULT_PORT}, or a free port "
+                             f"while that one is taken)")
     parser.add_argument("--no-status", action="store_true",
                         help="skip the live status panel at the bottom of the terminal while a task runs")
     parser.add_argument("--color", choices=style.COLOR_MODES, default="auto",
@@ -368,7 +467,8 @@ def main(argv=None):
     if args.prompt is not None and (mangled := _MSYS_COMMAND.fullmatch(args.prompt.strip())):
         parser.error(
             f"the prompt looks like /{mangled[1]} rewritten as a Windows path by MSYS2. Set "
-            "MSYS2_ARG_CONV_EXCL='/tree;/checkout;/reflect' for one-shot slash commands, as described in the README."
+            "MSYS2_ARG_CONV_EXCL='/tree;/checkout;/reflect;/compact;/remember' for one-shot slash commands, as "
+            "described in the README."
         )
     for stream in (sys.stdout, sys.stderr):
         _tolerant_output(stream)

@@ -50,7 +50,9 @@ def _glyphs(stream):
 class StatusBar:
     """Keep a live panel below the output of a running task."""
 
-    def __init__(self, stream, enabled, styled=False):
+    def __init__(self, stream, enabled, styled=False, brief=False):
+        # Brief keeps the panel to its header line, such as when the web view shows what each actor does.
+        self.brief = brief
         self.stream = stream
         self.enabled = enabled
         self.styled = styled
@@ -144,12 +146,12 @@ class StatusBar:
         if self.tokens:
             rate = self.rate()
             parts.append(f"{self.tokens:,} tokens" + (f", {rate:.0f} tok/s" if rate > 0 else ""))
-        if self.total:
+        if self.total and not self.brief:
             parts.append(f"{self.busy}/{self.total} slots busy")
         if self.started is not None:
             parts.append(f"total {_clock(now - self.started)}")
         rows = [(" · ".join(parts), "1;7")]
-        room = max(0, min(_MOST_LINES, height - 2) - 1)
+        room = 0 if self.brief else max(0, min(_MOST_LINES, height - 2) - 1)
         actors = list(self.actors.items())
         if len(actors) > room:
             # The latest changes matter most, so the panel keeps the actors that changed last.

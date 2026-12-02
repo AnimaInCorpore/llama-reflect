@@ -12,7 +12,7 @@ from unittest import mock
 
 from refl.client import ServerError, ServerProperties
 from refl.engine import TurnLimitError
-from refl.main import (_check_command, _check_fork_effort, _check_thinking, _fork_setup, _submit, _tolerant_output,
+from refl.main import (_check_command, _check_fork_effort, _check_thinking, _event, _fork_setup, _MSYS_COMMAND, _submit, _tolerant_output, _with_panel,
                        main)
 
 # Nothing listens on the discard port, so a test that reaches the server fails.
@@ -20,6 +20,48 @@ _NO_SERVER = "http://127.0.0.1:9"
 
 
 class MainTest(unittest.TestCase):
+    def test_total_request_budget_is_configurable_and_positive(self):
+        seen = []
+
+        async def run(args):
+            seen.append(args.max_requests)
+
+        with mock.patch("refl.main._run", run):
+            self.assertEqual(main(["hi"]), 0)
+            self.assertEqual(main(["hi", "--max-requests", "12"]), 0)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(["hi", "--max-requests", "0"])
+        self.assertEqual(seen, [80, 12])
+
+    def test_panel_polls_each_distinct_model(self):
+        async def check(fork_model):
+            ready = asyncio.Event()
+            seen, observed = [], []
+
+            class Server:
+                async def slot_stats(self, model):
+                    seen.append(model)
+                    return [{"id": 0, "is_processing": model == "fork"}]
+
+            class Panel:
+                start = stop = lambda self: None
+
+                async def poll(self, fetch):
+                    observed.extend(await fetch())
+                    ready.set()
+                    await asyncio.Event().wait()
+
+            engine = argparse.Namespace(server=Server(), model="main", fork_model=fork_model)
+            with mock.patch("refl.main._PANEL", Panel()):
+                await _with_panel(engine, ready.wait())
+            return seen, observed
+
+        seen, observed = asyncio.run(check("fork"))
+        self.assertEqual(seen, ["main", "fork"])
+        self.assertEqual([slot["is_processing"] for slot in observed], [False, True])
+        seen, observed = asyncio.run(check("main"))
+        self.assertEqual((seen, len(observed)), (["main"], 1))
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
 
@@ -114,6 +156,74 @@ class MainTest(unittest.TestCase):
             self.assertEqual(main(["hi"]), 0)
             self.assertEqual(main(["hi", "--challenge"]), 0)
         self.assertEqual(seen, [False, True])
+
+    def test_with_the_web_view_the_terminal_keeps_the_messages_for_the_user(self):
+        class Web:
+            def __init__(self):
+                self.messages = []
+
+            def message(self, message):
+                self.messages.append(message)
+
+        messages = ["read_file a.txt", "Thinking\nHm.", "» I read a.txt.", "reflect grep_search x",
+                    "Strategy\nReflection proposals\nProven ideas", "Reflection: 1 of 3 ideas proven; nothing to try",
+                    "Context: 80,000 of 98,304 tokens in use (81%)", "Check: verified: a.txt says a"]
+
+        def printed(web):
+            errors = io.StringIO()
+            with mock.patch("refl.main._WEB", web), mock.patch("refl.main.style.show_details", False), \
+                    contextlib.redirect_stderr(errors):
+                for message in messages:
+                    _event(message)
+            return errors.getvalue()
+
+        web = Web()
+        quiet = printed(web)
+        for shown in ("» I read a.txt.", "Reflection: 1 of 3", "Context: 80,000", "Check: verified"):
+            self.assertIn(shown, quiet)
+        for hidden in ("read_file a.txt", "Hm.", "grep_search", "Proven ideas"):
+            self.assertNotIn(hidden, quiet)
+        # The page gets every message, the ones the terminal shows too.
+        self.assertEqual(web.messages, messages)
+        # Without the web view, the terminal shows the tool calls as before.
+        self.assertIn("read_file a.txt", printed(None))
+
+    def test_compact_and_remember_reach_the_engine(self):
+        class Engine:
+            def __init__(self):
+                self.calls = []
+
+            async def compact(self):
+                self.calls.append("compact")
+
+            def remember(self, lesson):
+                self.calls.append(lesson)
+                return {"output": "Kept."}
+
+        engine = Engine()
+        asyncio.run(_submit(engine, "/compact"))
+        asyncio.run(_submit(engine, "/remember Use tabs."))
+        self.assertEqual(engine.calls, ["compact", "Use tabs."])
+        for prompt in ("/compact now", "/remember"):
+            with self.assertRaises(ValueError):
+                asyncio.run(_submit(engine, prompt))
+        self.assertEqual(_MSYS_COMMAND.fullmatch("C:/Program Files/Git/compact")[1], "compact")
+
+    def test_the_web_view_is_opt_in(self):
+        seen = []
+
+        async def run(args):
+            seen.append((args.web, args.web_port))
+
+        with mock.patch("refl.main._run", run):
+            self.assertEqual(main(["hi"]), 0)
+            self.assertEqual(main(["hi", "--web"]), 0)
+            self.assertEqual(main(["hi", "--web-port", "9001"]), 0)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                main(["hi", "--web-port", "70000"])
+        self.assertIn("expected a port from 0 to 65535", errors.getvalue())
+        self.assertEqual(seen, [(False, None), (True, None), (False, 9001)])
 
     def test_the_mentor_is_opt_in(self):
         seen = []

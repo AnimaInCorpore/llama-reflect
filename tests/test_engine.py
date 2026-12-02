@@ -32,6 +32,72 @@ _CLAIM = "<verify>status.txt contains old_ready</verify>"
 
 
 class EngineTest(unittest.TestCase):
+    def test_total_budget_counts_parallel_reflectors_and_leaves_the_main_branch_a_request(self):
+        (self.root / "a.txt").write_text("a\n", encoding="utf-8")
+        replies = [call("read_file", path="missing.txt"), call("read_file", path="missing.txt"),
+                   text("The investigation is still open."), text("Next turn.")]
+        engine, server, _ = make_engine(self.root, replies, max_requests=12, route=reflection_route())
+        self.assertEqual(asyncio.run(engine.respond("Fix it.")), "The investigation is still open.")
+        self.assertEqual(len(server.requests), 12)
+        self.assertTrue(any(node.branch_type == "reflection" for node in engine.tree.nodes))
+        self.assertTrue(any(node.branch_type == "verification" for node in engine.tree.nodes))
+        self.assertEqual(server.requests[-1]["tools"], [])
+        self.assertIsNone(engine.total_requests_left)
+        self.assertEqual(asyncio.run(engine.respond("Continue.")), "Next turn.")
+        self.assertEqual(len(server.requests), 13)
+        stored = json.loads(engine.tree.path.read_text(encoding="utf-8"))
+        self.assertTrue(stored["nodes"])
+
+    def test_total_budget_counts_context_retries_and_never_adds_an_extra_report(self):
+        replies = [ContextLimitError(1000, 12000, reply_tokens=20000),
+                   call("read_file", path="status.txt")]
+        engine, server, _ = make_engine(self.root, replies, max_requests=2, max_tokens=20000, forks=False)
+        with self.assertRaisesRegex(TurnLimitError, "2-request total inference budget"):
+            asyncio.run(engine.respond("Read the status."))
+        self.assertEqual(len(server.requests), 2)
+        self.assertIn("total inference budget", engine.tree.nodes[engine.tree.head].message["content"])
+
+    def test_final_reports_obey_the_total_budget(self):
+        for cap in (1, 2):
+            engine, server, _ = make_engine(self.root,
+                                            [call("read_file", path="status.txt"), text("Work remains.")],
+                                            max_turns=1, max_requests=cap, forks=False)
+            with self.assertRaises(TurnLimitError) as raised:
+                asyncio.run(engine.respond("Read the status."))
+            self.assertEqual(len(server.requests), cap)
+            self.assertEqual(raised.exception.report, "Work remains." if cap == 2 else None)
+
+    def test_a_context_retry_cannot_bypass_an_exhausted_total_budget(self):
+        engine, server, _ = make_engine(self.root, [ContextLimitError(1000, 12000, reply_tokens=20000)],
+                                        max_requests=1, max_tokens=20000, forks=False)
+        with self.assertRaisesRegex(TurnLimitError, "1-request total inference budget"):
+            asyncio.run(engine.respond("Fix it."))
+        self.assertEqual(len(server.requests), 1)
+        report = (engine.tree.path.parent / "last-report.md").read_text(encoding="utf-8")
+        self.assertIn("total inference budget", report)
+
+    def test_total_budget_also_caps_the_plan_challenge(self):
+        def route(request):
+            if request["system"].startswith(CHALLENGE_PROMPT):
+                return (call("read_file", path="status.txt") if request["tools"]
+                        else text('{"objection": ""}'))
+
+        replies = [call("write_file", path="new.txt", content="line\n" * 10), text("No changes yet.")]
+        engine, server, _ = make_engine(self.root, replies, challenge=True, route=route, max_requests=6)
+        self.assertEqual(asyncio.run(engine.respond("Create new.txt.")), "No changes yet.")
+        self.assertEqual(len(server.requests), 6)
+        self.assertTrue(any(node.branch_type == "challenge" for node in engine.tree.nodes))
+        self.assertFalse((self.root / "new.txt").exists())
+
+    def test_manual_reflection_has_the_same_total_cap(self):
+        engine, server, _ = make_engine(self.root, [], route=reflection_route(), max_requests=3)
+        engine.tree.append({"role": "user", "content": "Review the failed check."})
+        asyncio.run(engine.reflect())
+        self.assertLessEqual(len(server.requests), 3)
+        self.assertIsNone(engine.total_requests_left)
+        self.assertIsNone(engine.batch_left)
+        self.assertTrue(engine.tree.path.is_file())
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)

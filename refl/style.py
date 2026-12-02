@@ -67,7 +67,7 @@ _CONTEXT_WARNING = re.compile(r"Context: [\d,]+ of [\d,]+ tokens in use")
 # The pipe through which mintty, the terminal of MSYS2 and Git Bash, connects a native program, such as
 # \msys-1888ae32e00d56aa-pty0-to-master. An ordinary pipe between two programs has another name.
 _MSYS_PTY = re.compile(r"(?:msys|cygwin)-[0-9a-f]+-pty\d+-(?:to|from)-master")
-_STATUS = ("Model:", "Fork model", "Workspace:", "Slots:", "Slot status", "Server ", "Context:", "Reasoning effort",
+_STATUS = ("Model:", "Fork model", "Web view:", "Workspace:", "Slots:", "Slot status", "Server ", "Context:", "Reasoning effort",
            "Image input", "Session:", "Latest earlier session", "Enter a task", "Conversation switched")
 
 
@@ -125,6 +125,18 @@ def brief(message, lines=THINKING_LINES):
     hidden = len(body) - lines
     return (f"Thinking\n... {hidden} earlier line{'s' if hidden > 1 else ''}, --verbose shows all\n"
             + "\n".join(body[-lines:]))
+
+
+# The engine's messages for the user, which the terminal keeps while the web view shows everything else: the
+# model's words, the one-line summaries, and warnings.
+_FOR_USER = (CHAT_MARK, "Check:", "Reflection:", "Plan check:", "Context:", "The reply reached", "Budget: ",
+             "Strategy log unavailable", "Last report unavailable", "Diary unavailable", "Lesson ",
+             "Moderator\nOnly you can settle this")
+
+
+def is_for_user(message):
+    """Whether a message of the engine speaks to the user, rather than telling what it is doing."""
+    return message.startswith(_FOR_USER)
 
 
 def is_detail(message):

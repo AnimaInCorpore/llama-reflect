@@ -10,7 +10,9 @@ from .challenge import SIMPLIFIER, SIMPLIFY_ANSWER_PROMPT, SIMPLIFY_PROMPT
 from .challenge import answer_schema, format_objection, format_simplification, objection_of, simplification_of
 from .challenge import SMALL_EDIT_CHARS, SMALL_EDIT_LINES, simplification_claim, simplify_schema, small_edit
 from .client import THINKING_BUDGET_MESSAGE, ContextLimitError, ServerError, TokenLimitError
-from .context import shorten, shorten_point, without_old_thinking
+from . import lessons
+from .context import CHARS_PER_TOKEN, COMPACT_SHARE, FORK_HISTORY, KEPT_SHARE, SUMMARY_HEADER
+from .context import characters, diary, latest, shorten, shorten_point, step_lines, tail_start, without_old_thinking
 from .reflection import BREVITY_RULE, FACTS_RULE, GOAL_RULE, HONESTY_RULE, MANUAL, MAX_FACTS, REFLECTION_PROMPT
 from .reflection import BOOKWORM, MENTOR, MENTOR_FOCUS, MENTOR_REQUESTS, Role, StallDetector
 from .web import FETCH_TOOL, fetch_page, saved_sources
@@ -117,7 +119,41 @@ _BASH_TOOLS =[tool for tool in TOOLS if tool["function"]["name"] == "bash"]
 _ACT_ON_REFLECTION = 3
 _ENGINE_PROMPTS = ("Verification results", "Reflection results", "Plan challenge", "Not followed yet",
                    "For the user", "Run the smoke check now.", "Carry out the moderator's plan now", "Carry out the revised plan now", "Your last reply reached the limit",
-                   "This is the final request", "The request limit of this turn is reached", "Budget:")
+                   "This is the final request", "The request limit of this turn is reached", "Budget:",
+                   SUMMARY_HEADER)
+# The main branch's tool for what the user teaches it, which later sessions get with their prompts.
+_REMEMBER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "remember",
+        "description": ("Keep one lesson for later sessions in this workspace. Use it when the user corrects an "
+                        "assumption of yours, points out a mistake or an issue you missed, or says how they want "
+                        "things done. Write it as a short general instruction with its reason, not as a report of "
+                        "this task."),
+        "parameters": {"type": "object", "properties": {"lesson": {"type": "string"}}, "required": ["lesson"],
+                       "additionalProperties": False},
+    },
+}
+_REMEMBER_RULE = (
+    "When the user corrects an assumption of yours, points out a mistake or an issue you missed, or says how they "
+    "want things done, call remember with the lesson before you go on."
+)
+# Asks the model to sum up the older steps, which the summary then stands for.
+_COMPACT_PROMPT = (
+    "Reflect is about to compact this conversation to save context: the steps before the latest ones will be "
+    "replaced by what you write now, so write it for yourself. Do not call tools. Under these headings, briefly "
+    "and concretely: Goal; Corrections and wishes of the user; Done, with the paths of the files you changed; "
+    "Learned, the facts you checked, with file and line; Failed, what did not work and why; Next. Keep the exact "
+    "names, paths, commands, and error messages that you will need, and stay under 600 words."
+)
+# The thinking tokens for a summary, the characters that the latest steps keep when the context size is unknown,
+# the least that is worth summing up, the lines that stand for it without a summary, and the longest request
+# that a summary quotes whole.
+_COMPACT_THINKING = 2048
+_KEPT_CHARS = 24_000
+_WORTH_COMPACTING = 2000
+_FALLBACK_CHARS = 8000
+_QUOTED_REQUEST = 4000
 # A note to the main branch when few requests of the turn remain. In a history benchmark run, the model passed the
 # tests at request 24 of 40, then documented, reread files, and started on a similar problem nobody had asked
 # about, and the turn ended at the limit without an answer. The model never saw how many requests it had left.
@@ -343,7 +379,8 @@ def _call_summary(function):
         if name == "grep_search":
             parts += [json.dumps(args.get("pattern", ""), ensure_ascii=False), str(args.get("path", ""))]
         else:
-            parts.append(str(args.get("command") or args.get("path") or args.get("url") or ""))
+            parts.append(str(args.get("command") or args.get("path") or args.get("url") or args.get("lesson")
+                             or ""))
     text = " ".join(" ".join(parts).split())
     return text if len(text) <= 200 else text[:197] + "..."
 
@@ -496,11 +533,57 @@ _MIN_REPLY = 4096
 _CONTEXT_MARGIN = 16
 
 
+def _is_request(message):
+    """Whether `message` is a request of the user's, rather than one that Reflect added."""
+    content = message.get("content")
+    return message["role"] == "user" and isinstance(content, str) and not content.startswith(_ENGINE_PROMPTS)
+
+
+def _requests(messages, heading="The user asked, in order:"):
+    """The user's requests among `messages`, in their own words, as a part of a summary, or ""."""
+    quoted = []
+    for number, message in enumerate((message for message in messages if _is_request(message)), 1):
+        text = message["content"]
+        if len(text) > _QUOTED_REQUEST:
+            text = f"{text[:_QUOTED_REQUEST]}\n[The rest of this request is cut. The diary has all of it.]"
+        quoted.append(f"{number}. {text}")
+    return "\n".join([heading, *quoted]) if quoted else ""
+
+
+def _changed_files(messages):
+    """The paths that write_file and edit_file changed in `messages`."""
+    calls, paths = {}, []
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            calls[call["id"]] = call["function"]
+        function = calls.get(message.get("tool_call_id")) if message["role"] == "tool" else None
+        if function and function["name"] in EDIT_TOOLS:
+            try:
+                if json.loads(message["content"]).get("changed"):
+                    paths.append(str(json.loads(function["arguments"])["path"]))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+    return list(dict.fromkeys(paths))
+
+
+def _both(first, second):
+    """One on_text for those of two listeners that exist, or None without any."""
+    if not (first and second):
+        return first or second
+
+    def on_text(kind, text):
+        first(kind, text)
+        second(kind, text)
+
+    return on_text
+
+
 class Engine:
     def __init__(self, server, model, workspace, tree, max_turns, max_tokens, on_tool, *, forks=True,
                  verification=True, thinking="auto", thinking_budget=None, fork_effort=None, context_size=None,
                  vision=False, challenge=False, on_progress=None, fork_thinking_budget=None, mentor=False,
-                 fetcher=None, wise_guy=False, sibling=None, fork_model=None, fork_vision=None):
+                 fetcher=None, wise_guy=False, sibling=None, fork_model=None, fork_vision=None, max_requests=80, watch=None,
+                 compact=True, fork_history=FORK_HISTORY, fork_context_size=None, learn=True):
         self.server = server
         self.model = model
         # The model of critics, verifiers, reviewers, and the moderator, and whether it takes image input. A second
@@ -512,6 +595,8 @@ class Engine:
         self.stalls = StallDetector(tree.reflection)
         self.max_turns = max_turns
         self.requests_left = None
+        self.max_requests = max_requests
+        self.total_requests_left = None
         self.max_tokens = max_tokens
         self.on_tool = on_tool
         self.forks = forks
@@ -563,11 +648,29 @@ class Engine:
         # request, which is lower than --max-tokens when the conversation fills the context.
         self.shortened = 1
         self.reply_limit = max_tokens
+        # Whether the main branch is compacted near the end of its context, and the context tokens of its latest
+        # request.
+        self.compaction = compact
+        self.main_tokens = None
+        # The tokens of older conversation that a fork gets whole, None for all of it, and the fork model's context.
+        self.fork_history = fork_history
+        self.fork_context_size = fork_context_size or (context_size if self.fork_model == model else None)
+        # The whole main conversation as text, for the model and its forks to search.
+        self.diary_path = f".refl/diary/{tree.path.stem}.md"
+        # Whether the main branch records lessons from the user, and the lessons in its prompt. The prompt keeps
+        # those of the start, because a changed one makes the server process the conversation again; a compaction,
+        # which does that anyway, takes the new ones.
+        self.learn = learn
+        self.main_lessons = lessons.prompt(workspace.root) if learn else ""
+        self.tools = [*TOOLS, _REMEMBER_TOOL] if learn else TOOLS
         # Whether the server takes image input. Without it the model does not get the view_image tool.
         self.vision = vision
         # Called with the phase and its counts, such as critics=(4, 6), for a status line. Counts per phase.
         self.on_progress = on_progress
         self.counts = {}
+        # Takes every model request with the pieces of its reply, such as the web view: watch.request(actor,
+        # model, fork, branch) returns an object with piece(kind, text) and end(message, error).
+        self.watch = watch
 
     def _progress(self, **fields):
         """Report the phase, which resets its counts, or parts of it, such as moderator="ruling"."""
@@ -585,6 +688,11 @@ class Engine:
         The tone is wait, work, good, bad, or quiet, such as work for "reading SPEC.md" and good for "proven".
         """
         self._progress(actor=(name, doing, tone))
+
+    def _result(self, kind, name, result, detail=""):
+        """Report to the web view how a reviewer's idea, a critic's finding, a claim, or a ruling ended."""
+        if self.watch is not None:
+            self.watch.result(kind, name, result, " ".join(str(detail).split())[:300])
 
     def _stream_to_panel(self, actor):
         """Return on_text for a streamed request of `actor` that reports its progress, or None without a panel."""
@@ -637,24 +745,27 @@ class Engine:
         return "\n\n" + " ".join(notes) if notes else ""
 
     def _messages(self, leaf, *, system_prompt=None):
-        messages = self.tree.messages(leaf)
+        entries = self.tree.view(leaf, note=self._diary_note())
+        messages = [message for message, _ in entries]
         if system_prompt is not None:
             # A fork: the images that the main branch viewed stay with the main branch.
-            main, node = [], leaf
-            while node is not None:
-                main.append(self.tree.nodes[node].branch_type == "main")
-                node = self.tree.nodes[node].parent_id
-            messages = _without_images(messages, list(reversed(main)))
+            main = [branch == "main" for _, branch in entries]
+            messages = self._condensed(_without_images(messages, main), main)
         skills = self.workspace.skill_paths()
         # Build the main prompt for each request so resumed sessions, --linear, and --no-verify use the
         # current instructions.
         system = system_prompt or (SYSTEM_PROMPT if self.verification else _NO_VERIFY_PROMPT)
         system += "\n\n" + _PROJECT_WRITE_RULE + "\n\n" + _DEPENDENCY_RULE
         if system_prompt is None:
+            if self.learn:
+                system += "\n\n" + _REMEMBER_RULE
             system += self._earlier_work_note()
         guidance = self.workspace.project_guidance()
         if guidance:
             system += "\n\n" + guidance
+        learned = self.main_lessons if system_prompt is None else self._fork_lessons()
+        if learned:
+            system += "\n\n" + learned
         if skills:
             system += "\n\nRead relevant project skills before investigating: " + json.dumps(skills, ensure_ascii=False)
         messages[0] = {**messages[0], "content": system}
@@ -663,10 +774,149 @@ class Engine:
     def _brief_messages(self, leaf, start, system):
         """Messages for a role that sees only its own branch from `start`, without the main conversation."""
         system += "\n\n" + _DEPENDENCY_RULE
-        guidance = self.workspace.project_guidance()
-        if guidance:
-            system += "\n\n" + guidance
+        for part in (self.workspace.project_guidance(), self._fork_lessons()):
+            if part:
+                system += "\n\n" + part
         return [{"role": "system", "content": system}, *self.tree.messages(leaf, start=start)]
+
+    def _fork_lessons(self):
+        """The lessons for a fork's prompt, the latest ones included: a fork has no cached prompt to keep."""
+        return lessons.prompt(self.workspace.root) if self.learn else ""
+
+    def remember(self, lesson):
+        """Keep a lesson from the user for this and later sessions, and say so."""
+        lesson = lessons.one_line(lesson)
+        if not lesson:
+            return {"error": "remember needs a lesson"}
+        try:
+            added = lessons.add(self.workspace.root, lesson)
+        except OSError as error:
+            self.on_tool(f"Lesson not saved: {error}")
+            return {"error": f"The lesson could not be saved: {error}"}
+        self.on_tool(f"Lesson {'learned' if added else 'already known'}: {lesson}")
+        return {"output": f"Kept in {lessons.LESSONS_PATH}." if added else "Already kept."}
+
+    def _diary_note(self):
+        return (f"Every step with its result is in {self.diary_path}. Search it with grep_search or read it with "
+                f"read_file when you need a detail, and read a project file again before you edit it.")
+
+    def _write_diary(self):
+        """Write the whole main conversation to the diary, which summaries of older steps point to."""
+        try:
+            ensure_git_ignored(self.workspace.root / ".refl" / "diary")
+            text = diary(self.tree.messages(self.tree.head)[1:], _call_summary, tool_text)
+            (self.workspace.root / self.diary_path).write_text(
+                f"# Diary\n\nSession: {self.tree.path.stem}\n\n{text}\n", encoding="utf-8")
+        except OSError as error:
+            self.on_tool(f"Diary unavailable: {error}")
+
+    def _condensed(self, messages, main):
+        """A fork's messages, with one line per step for the older part of a long main conversation. The latest
+        steps before the fork stay as they are, and so do the fork's own messages after it.
+        """
+        if self.fork_history is None:
+            return messages
+        budget = self.fork_history * CHARS_PER_TOKEN
+        if self.fork_context_size:
+            budget = min(budget, self.fork_context_size * CHARS_PER_TOKEN // 3)
+        end = main.index(False) if False in main else len(messages)
+        if sum(characters(message) for message in messages[1:end]) <= budget:
+            return messages
+        start = tail_start(messages[:end], budget // 2)
+        if start is None or start <= 1:
+            return messages
+        older = messages[1:start]
+        first = older[0].get("content")
+        compacted = isinstance(first, str) and first.startswith(SUMMARY_HEADER)
+        if compacted:
+            # The summary of a compaction stays whole.
+            summary, older = first.replace(self._diary_note(), "").strip(), older[1:]
+        else:
+            summary = f"{SUMMARY_HEADER} (the older steps, to save context)"
+        lines = latest(step_lines([message for message in older if not _is_request(message)], _call_summary),
+                       budget // 4)
+        steps = "Earlier steps, one line each:\n" + "\n".join(lines) if lines else ""
+        self._write_diary()
+        asked = _requests(older, "After that the user asked:" if compacted else "The user asked, in order:")
+        text = "\n\n".join(part for part in (summary, asked, steps, self._diary_note()) if part)
+        kept = messages[start:]
+        if kept[0]["role"] == "user" and isinstance(kept[0].get("content"), str):
+            kept = [{**kept[0], "content": f"{text}\n\n{kept[0]['content']}"}, *kept[1:]]
+        else:
+            kept = [{"role": "user", "content": text}, *kept]
+        return [messages[0], *kept]
+
+    async def compact(self):
+        """/compact: sum up everything but the latest step."""
+        if self.tree.head == 0:
+            raise ValueError("Start a task before using /compact.")
+        self._close_unfinished_round()
+        self.tree.save()
+        self.total_requests_left = self.max_requests
+        try:
+            if not await self._compact(manual=True, keep=0):
+                self.on_tool("Context: there is nothing to compact yet.")
+        finally:
+            self.total_requests_left = None
+
+    async def _compact(self, *, manual=False, keep=None):
+        """Sum up the older steps of the main conversation, so that its requests, and the forks', hold the summary
+        in their place. The latest steps within `keep` characters stay. The session file and the diary keep every
+        step. Returns whether there was something to sum up.
+        """
+        if not (self.compaction or manual):
+            return False
+        path, messages = self.tree.path_ids(self.tree.head), self.tree.messages(self.tree.head)
+        if keep is None:
+            room = self._room()
+            keep = int(room * KEPT_SHARE) * CHARS_PER_TOKEN if room else _KEPT_CHARS
+        start = tail_start(messages, keep)
+        previous = self.tree.compaction(self.tree.head)
+        done = path.index(previous["keep"]) if previous else 1
+        if start is None or sum(characters(message) for message in messages[done:start]) < _WORTH_COMPACTING:
+            return False
+        self.on_tool("Context: compacting. The model sums up its older steps.")
+        view = self._messages(self.tree.head)
+        before = sum(characters(message) for message in view[1:])
+        # A request that has just arrived stays as it is, and the model must not start on it here.
+        if _is_request(view[-1]):
+            view = view[:-1]
+        if view[-1]["role"] == "user" and isinstance(view[-1].get("content"), str):
+            view[-1] = {**view[-1], "content": f"{view[-1]['content']}\n\n{_COMPACT_PROMPT}"}
+        else:
+            view.append({"role": "user", "content": _COMPACT_PROMPT})
+        self._progress(phase="Compacting")
+        # The summary has a budget of its own, so it takes none of the turn's requests.
+        batch = self.batch_left, self.batch_name
+        self.batch_left, self.batch_name = 1, "summary"
+        try:
+            reply = await self._complete(view, self.tools, actor="Summary", thinking_limit=_COMPACT_THINKING)
+            summary = reply.get("content")
+        except (ServerError, TurnLimitError) as error:
+            self.on_tool(f"Context: no summary from the model: {error}")
+            summary = None
+        finally:
+            self.batch_left, self.batch_name = batch
+        if not isinstance(summary, str) or not summary.strip():
+            lines = latest(step_lines([message for message in messages[done:start] if not _is_request(message)],
+                                      _call_summary), _FALLBACK_CHARS)
+            earlier = previous["summary"] if previous else ""
+            summary = "\n".join([earlier, "Earlier steps, one line each:", *lines]).strip()
+        files = _changed_files(messages[1:start])
+        parts = [f"{SUMMARY_HEADER} (Reflect compacted the conversation to save context)",
+                 _requests(messages[1:start]), summary.strip(),
+                 "Files written or edited: " + ", ".join(files) if files else ""]
+        self.tree.compact(path[start], "\n\n".join(part for part in parts if part))
+        self.shortened, self.main_tokens, self.context_warnings = 1, None, 0
+        if self.learn:
+            self.main_lessons = lessons.prompt(self.workspace.root)
+        self._write_diary()
+        self.tree.save()
+        after = sum(characters(message) for message in self._messages(self.tree.head)[1:])
+        self.on_tool(f"Context: compacted {start - done:,} messages into a summary, about "
+                     f"{before // CHARS_PER_TOKEN:,} to {after // CHARS_PER_TOKEN:,} tokens. Every step is in "
+                     f"{self.diary_path}.")
+        return True
 
     def _user_request(self, anchor):
         """The user's latest request on the path to `anchor`, without the messages that Reflect adds."""
@@ -695,11 +945,12 @@ class Engine:
         return "\n\n".join(parts)
 
     async def _complete(self, messages, tools, *, fork=False, response_format=None, temperature=0.0,
-                        tool_choice=None, branch=None, actor=None):
+                        tool_choice=None, branch=None, actor=None, thinking_limit=None):
         """Request a completion. `branch` names a fork by the ID of its first node, so it gets its own session.
 
-        `actor` names who asks, such as a critic, for the status panel. While a panel listens, the reply streams,
-        and each piece reports that actor's tokens, speed, and latest text.
+        `actor` names who asks, such as a critic, for the status panel and the web view. While one of them
+        listens, the reply streams: the panel reports each actor's tokens, speed, and latest text, and the web
+        view shows the whole reply.
         """
         if self.batch_left is not None:
             if self.batch_left <= 0:
@@ -711,6 +962,8 @@ class Engine:
             self.requests_left -= 1
         thinking = self.thinking == "auto" or (self.thinking == "main" and not fork)
         budget = self.fork_thinking_budget if fork else self.thinking_budget
+        if thinking_limit is not None:
+            budget = min(budget or thinking_limit, thinking_limit)
         if not fork and self.batch_name is None:
             self._progress(phase="Next step, thinking" if thinking else "Next step")
         model, vision = (self.fork_model, self.fork_vision) if fork else (self.model, self.vision)
@@ -719,9 +972,10 @@ class Engine:
         if not vision:
             tools = [tool for tool in tools if tool["function"]["name"] != "view_image"]
         # A request that does not fit gets a smaller reply, down to a quarter of --max-tokens, if the server counts
-        # the reply against the context. Below that, the older messages are shortened, once for the main branch,
-        # whose later requests keep that shortening so the server's cache holds.
-        raw, shortened, reply = without_old_thinking(messages), self.shortened, self.max_tokens
+        # the reply against the context or cut it off where the context ends. Below that, the older messages are
+        # shortened, once for the main branch, whose later requests keep that shortening so the server's cache holds.
+        raw, reply = without_old_thinking(messages), self.max_tokens
+        shortened = min(self.shortened, shorten_point(len(raw)))
         floor = min(self.max_tokens, max(_MIN_REPLY, self.max_tokens // 4))
         while True:
             sent = attach_images(shorten(raw, shortened), vision)
@@ -731,7 +985,20 @@ class Engine:
             if not fork:
                 self.reply_limit = reply
             try:
-                stream = self._stream_to_panel(actor or (None if fork else "Main branch"))
+                # All branches share this hard cap. Count each actual attempt, including context retries.
+                # Forks and batch steps leave the last request for the main branch.
+                if self.total_requests_left is not None:
+                    if self.total_requests_left <= (1 if fork or self.batch_left is not None else 0):
+                        raise TurnLimitError(f"Reached the {self.max_requests}-request total inference budget. "
+                                             "Send a follow-up to continue, or raise --max-requests.")
+                    self.total_requests_left -= 1
+                name = actor or (None if fork else "Main branch")
+                stream = self._stream_to_panel(name)
+                watched = self.watch.request(name or "Fork", model, fork, branch) if self.watch else None
+                on_text = _both(stream, watched.piece if watched else None)
+                listeners = {"on_text": on_text} if on_text else {}
+                if watched:
+                    listeners["on_usage"] = watched.usage
                 try:
                     message, tokens = await self.server.complete(model, sent, tools, reply,
                                                                  response_format=response_format,
@@ -740,10 +1007,16 @@ class Engine:
                                                                  thinking_budget=limit if thinking else budget,
                                                                  reasoning_effort=self.fork_effort if fork else None,
                                                                  session=self._session(branch),
-                                                                 **({"on_text": stream} if stream else {}))
+                                                                 **listeners)
+                except BaseException as error:
+                    if watched:
+                        watched.end(error=error)
+                    raise
                 finally:
                     if stream:
                         stream("done", "")
+                if watched:
+                    watched.end(message)
                 break
             except ContextLimitError as error:
                 room = error.n_ctx - error.tokens - _CONTEXT_MARGIN if error.reply_tokens is not None else None
@@ -755,19 +1028,46 @@ class Engine:
                 else:
                     raise ContextLimitError(error.tokens, error.n_ctx, self._context_advice(),
                                             reply_tokens=error.reply_tokens) from None
+            except TokenLimitError as error:
+                # llama-server accepts a prompt that fits and cuts the reply off where the context ends, which looks
+                # like a reply at its token limit. The token counts tell them apart.
+                size = self.fork_context_size if fork else self.context_size
+                used, written = error.prompt_tokens, error.reply_tokens
+                filled = (size is not None and used is not None and written is not None and written < reply
+                          and used + written >= size - _CONTEXT_MARGIN)
+                if not filled and reply == self.max_tokens:
+                    raise
+                room = size - used - _CONTEXT_MARGIN if filled else None
+                point = shorten_point(len(raw))
+                if room is not None and floor <= room < reply:
+                    reply = room
+                    if not fork:
+                        self.on_tool(f"Context: the reply reached the end of the context. Asking again with room "
+                                     f"for {room:,} tokens.")
+                elif point > shortened and shorten(raw, point) != shorten(raw, shortened):
+                    shortened, reply = point, self.max_tokens
+                elif filled:
+                    raise ContextLimitError(used, size, self._context_advice(), filled=True) from None
+                else:
+                    raise TokenLimitError(f"The reply did not fit in the {reply:,} tokens that the server's context "
+                                          f"left for it. {self._context_advice()}",
+                                          prompt_tokens=used, reply_tokens=written) from None
         if not fork and shortened > self.shortened:
             self.shortened = shortened
             self.on_tool(f"Context: shortened the {shortened - 1:,} older messages to fit the server's context: "
                          f"long tool output and file contents are cut, and images are left out.")
         budget = limit
         reasoning = message.get("reasoning_content")
-        if not fork and isinstance(reasoning, str) and reasoning.strip():
+        summing = self.batch_name == "summary"
+        if not fork and not summing and isinstance(reasoning, str) and reasoning.strip():
             # The main branch's thinking, shown when its reply arrives. Requests do not stream, so not sooner.
             self.on_tool("Thinking\n" + reasoning.strip())
         if thinking and isinstance(reasoning, str) and reasoning.rstrip().endswith(THINKING_BUDGET_MESSAGE):
             self.on_tool(f"Thinking stopped at its budget of {budget:,} tokens")
-        if not fork and tokens and self.context_size:
-            self._check_context(tokens)
+        if not fork and not summing and tokens:
+            self.main_tokens = tokens
+            if self.context_size:
+                self._check_context(tokens)
         return message
 
     def _session(self, branch):
@@ -780,6 +1080,12 @@ class Engine:
                 f"server more context per slot, such as a larger -c or a smaller -np for llama-server, and continue "
                 f"with --resume {self.tree.path.stem}.")
 
+    def _room(self):
+        """The tokens that the conversation may take: the context less one reply, unless that leaves less than half."""
+        if not self.context_size:
+            return None
+        return self.context_size - self.max_tokens if self.max_tokens * 2 <= self.context_size else self.context_size
+
     def _check_context(self, tokens):
         """Warn once as the main conversation passes each share of the room it has in the server's context.
 
@@ -788,15 +1094,16 @@ class Engine:
         unless that would leave less than half. With 32,768 of 131,072 tokens, requests fail at 98,304, where a
         warning at 75% of the whole context would only just appear.
         """
-        room = self.context_size - self.max_tokens if self.max_tokens * 2 <= self.context_size else self.context_size
+        room = self._room()
         share = tokens / room
         reached = sum(share >= limit for limit in _CONTEXT_WARNINGS)
         if reached > self.context_warnings:
             self.context_warnings = reached
             reserve = (f", keeping {self.max_tokens:,} of the {self.context_size:,} for a reply"
                        if room < self.context_size else "")
-            self.on_tool(f"Context: {tokens:,} of {room:,} tokens in use ({share:.0%}){reserve}. When it is full, "
-                         f"Reflect gives replies less room and then shortens older messages.")
+            then = (f"At {COMPACT_SHARE:.0%} Reflect compacts the conversation." if self.compaction else
+                    "When it is full, Reflect gives replies less room and then shortens older messages.")
+            self.on_tool(f"Context: {tokens:,} of {room:,} tokens in use ({share:.0%}){reserve}. {then}")
 
     async def _template_moves_text(self, model):
         """Check whether the model's chat template renders an assistant's text after its tool results."""
@@ -824,7 +1131,15 @@ class Engine:
         for call in calls:
             function = call["function"]
             name = function["name"]
-            if defer and name not in _READ_ONLY_NAMES:
+            if name == "remember":
+                # It changes no project file, so it is never deferred.
+                try:
+                    lesson = json.loads(function["arguments"])["lesson"]
+                except (KeyError, TypeError, ValueError):
+                    lesson = ""
+                result = (self.remember(lesson) if self.learn and not read_only
+                          else {"error": "remember is available only on the main branch."})
+            elif defer and name not in _READ_ONLY_NAMES:
                 # Reads change nothing, so they run now. In one session a grep held back with an edit had to be
                 # reissued after the plan check.
                 result = {"error": f"Tool call deferred. Reissue it after reviewing {defer}."}
@@ -1036,6 +1351,7 @@ class Engine:
         self.tree.finish_fork(leaf, anchor, "pruned")
         self.on_tool(f"Reflection {role.name}: {reason}")
         self._actor(role.name, "no idea", "quiet")
+        self._result("idea", role.name, "no result", reason)
         return None
 
     async def _proven_idea(self, anchor, stall, role, brief, history):
@@ -1048,6 +1364,7 @@ class Engine:
         if not facts:
             self.on_tool(f"Reflection {role.name}: dropped, the idea names no facts.")
             self._actor(role.name, "dropped, no facts named", "quiet")
+            self._result("idea", role.name, "dropped", f"No facts named: {answer.get('proposal', '')}")
             return None
         self._actor(role.name, "verifier checks its facts", "work")
         self._tick("verifiers", done=0, total=1)
@@ -1061,8 +1378,10 @@ class Engine:
             what = "its fact is not" if len(facts) == 1 else f"none of its {len(facts)} facts is"
             self.on_tool(f"Reflection {role.name}: dropped, {what} confirmed. {verdicts[0].partition('] ')[2]}")
             self._actor(role.name, f"dropped, facts {why}", "bad" if refuted else "quiet")
+            self._result("idea", role.name, "dropped", f"Facts {why}: {answer.get('proposal', '')}")
             return None
         self._actor(role.name, f"proven: {_short(answer.get('proposal', ''))}", "good")
+        self._result("idea", role.name, "proven", answer.get("proposal", ""))
         idea = _format_proposal({**answer, "facts": confirmed})[:800]
         if len(confirmed) < len(facts):
             idea += f" ({len(confirmed)} of {len(facts)} facts confirmed.)"
@@ -1123,10 +1442,12 @@ class Engine:
             self.on_tool(f"Moderator\n{plan}")
             self._strategy_event(f"### Plan\n\n{plan}")
             outcome = f"the moderator chose {chosen}: {step}"
+            self._result("choice", chosen, "chosen", step)
             content = (f"Reflection results\n{heading}: {reason}\n\nChosen idea\n- {chosen}: {ideas[chosen]}\n\n"
                        f"{plan}\n\n{_AFTER_REFLECTION}\n\n{_CARRY_OUT}")
         elif chosen == "none":
             outcome = "the moderator found that none serves your request"
+            self._result("choice", "Moderator", "none chosen", "No proven idea serves the request.")
             self.on_tool("Moderator\nNo proven idea serves the user's request.")
             content = (f"Reflection results\n{heading}: {reason}\n\nThe moderator found that no proven idea serves "
                        f"the user's request. Do not go back to the edits or commands you repeated before this "
@@ -1236,6 +1557,9 @@ class Engine:
             answer, verdict = result
             line = f"{critic.name}: {format_objection(answer)[:800]}"
             label, _, detail = verdict.partition("] ")
+            self._result("finding", critic.name,
+                         {"[VERIFIED": "proven", "[FALSE ASSUMPTION": "refuted"}.get(label, "not proven"),
+                         objection_of(answer))
             if label == "[VERIFIED":
                 proven.append((critic, objection_of(answer), f"{line} Verifier: {detail}"))
             else:
@@ -1262,6 +1586,9 @@ class Engine:
         ruled = [(ruling, f"- {line}" + (f" Moderator: {reason}" if reason else ""))
                  for (*_, line), (ruling, reason) in zip(findings, rulings)]
         self.on_tool("Moderator\n" + "\n".join(f"{ruling}: {line[2:]}" for ruling, line in ruled))
+        for (critic, *_), (ruling, reason) in zip(findings, rulings):
+            words = {"follow": "to follow", "dismiss": "dismissed", "ask_user": "your decision"}
+            self._result("ruling", critic.name, words.get(ruling, ruling), reason)
         tally = [f"{sum(ruling == kind for ruling, _ in ruled)} {kind}" for kind in ("follow", "dismiss", "ask_user")]
         self._actor("Moderator", " · ".join(count for count in tally if not count.startswith("0 ")), "good")
         ask = [line for ruling, line in ruled if ruling == "ask_user"]
@@ -1334,7 +1661,8 @@ class Engine:
         """Ask the moderator one question in a fork that sees only `content`, and return its parsed answer."""
         start = leaf = self.tree.append({"role": "user", "content": content}, parent_id=anchor,
                                         branch_type="moderator")
-        messages = [{"role": "system", "content": f"{MODERATOR_PROMPT}\n\n{task}"}, {"role": "user", "content": content}]
+        system = "\n\n".join(part for part in (MODERATOR_PROMPT, task, self._fork_lessons()) if part)
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         doing = {RULING_PROMPT: "ruling", CHECK_PROMPT: "checking the revised plan", CHOICE_PROMPT: "choosing"}
         self._progress(moderator=doing.get(task, "deciding"))
         self._actor("Moderator", doing.get(task, "deciding"), "work")
@@ -1404,8 +1732,11 @@ class Engine:
         if label != "[VERIFIED":
             self.on_tool(f"Challenge\nDropped the simpler strategy: {detail}")
             self._actor(SIMPLIFIER.name, "strategy not proven", "bad" if label == "[FALSE ASSUMPTION" else "quiet")
+            self._result("finding", SIMPLIFIER.name,
+                         "refuted" if label == "[FALSE ASSUMPTION" else "not proven", strategy)
             return None
         self._actor(SIMPLIFIER.name, "simpler strategy proven", "good")
+        self._result("finding", SIMPLIFIER.name, "proven", strategy)
         line = f"{SIMPLIFIER.name}: {format_simplification(answer)[:800]} Verifier: {detail}"
         return SIMPLIFIER, strategy, line
 
@@ -1469,6 +1800,7 @@ class Engine:
         self.tree.finish_fork(leaf, anchor, "pruned")
         self.on_tool(f"Challenge {critic.name}: {reason}")
         self._actor(critic.name, "nothing found" if reason == nothing else _short(reason), "quiet")
+        self._result("finding", critic.name, "no result", reason)
         return None
 
     async def reflect(self):
@@ -1478,7 +1810,11 @@ class Engine:
             raise ValueError("Start a task before using /reflect.")
         self._close_unfinished_round()
         self.tree.save()
-        await self._reflect("Review the current conversation and propose the next action.", manual=True)
+        self.total_requests_left = self.max_requests
+        try:
+            await self._reflect("Review the current conversation and propose the next action.", manual=True)
+        finally:
+            self.total_requests_left = None
         self.tree.append({"role": "assistant", "content": "Reflection complete. The findings are ready for the next task."})
         self.tree.save()
 
@@ -1490,7 +1826,10 @@ class Engine:
         self._close_unfinished_round()
         self.tree.append({"role": "user", "content": prompt})
         self.tree.save()
+        # A resumed session's summary points to its own diary.
+        self._write_diary()
         self.requests_left = self.max_turns
+        self.total_requests_left = self.max_requests
         try:
             answer = await self._respond()
             self._keep_report(prompt, answer)
@@ -1499,14 +1838,15 @@ class Engine:
             note = f"[Turn stopped] {error}"
             # The report and the note form one reply, so the conversation keeps alternating between roles.
             report = getattr(error, "report", None)
-            if report:
-                self._keep_report(prompt, f"{report}\n\n{note}")
+            self._keep_report(prompt, f"{report}\n\n{note}" if report else note)
             self.tree.append({"role": "assistant", "content": f"{report}\n\n{note}" if report else note})
             self.tree.save()
             raise
         finally:
             self.track_strategy = False
             self.requests_left = None
+            self.total_requests_left = None
+            self._write_diary()
 
     def _keep_report(self, prompt, answer):
         """Keep the turn's answer in .refl/sessions/last-report.md, so that a later session can pick up from it.
@@ -1575,17 +1915,30 @@ class Engine:
         cut_off = False
         # The note comes once per turn, and only if the turn has more requests than it allows for.
         note_at = min(_BUDGET_NOTE_AT, self.max_turns // 2)
-        while self.requests_left:
-            if note_at >= 2 and self.requests_left == note_at:
+        while self.requests_left and self.total_requests_left:
+            left = min(self.requests_left, self.total_requests_left)
+            if note_at >= 2 and left <= note_at:
+                note_at = left
                 self.on_tool(f"Budget: {note_at} requests left in this turn")
                 self.tree.append({"role": "user", "content": _BUDGET_NOTE.format(left=note_at)})
                 self.tree.save()
                 note_at = 0
-            if reflected and self.requests_left == 1:
+            room = self._room()
+            if room and self.main_tokens and self.main_tokens >= COMPACT_SHARE * room:
+                self.main_tokens = None
+                await self._compact()
+            if reflected and left == 1:
                 return await (self._smoke_check() if self.wrote_files else self._final_answer())
             try:
-                message = await self._complete(self._messages(self.tree.head), TOOLS)
+                message = await self._complete(self._messages(self.tree.head), self.tools)
+            except ContextLimitError:
+                # Shortening was not enough. Sum up the older steps, if any are left to sum up.
+                if await self._compact(keep=0):
+                    continue
+                raise
             except TokenLimitError:
+                if self.reply_limit < self.max_tokens and await self._compact(keep=0):
+                    continue
                 # A reply cut off mid-way, often while writing a large file, is lost. Ask once for a shorter one.
                 if cut_off:
                     raise
@@ -1612,7 +1965,8 @@ class Engine:
                 self.on_tool(CHAT_MARK + words.replace("\n", "\n" + " " * len(CHAT_MARK)))
 
             # The challenge has its own requests, but the plan needs at least one more of the turn's.
-            challenge = not claims and self.requests_left >= 1 and self._first_change(calls)
+            challenge = (not claims and self.requests_left >= 1 and self.total_requests_left >= 2
+                         and self._first_change(calls))
             leaf = self.tree.append(message)
             defer = "the verification verdict" if claims else "the plan challenge" if challenge else None
             await self._observe(leaf, calls, defer=defer, stalls=self.stalls if self.forks else None)
@@ -1636,6 +1990,8 @@ class Engine:
                     label = verdict[1:].partition("]")[0]
                     self._actor(name, f"{label.lower()}: {_short(claim)}",
                                 {"VERIFIED": "good", "FALSE ASSUMPTION": "bad"}.get(label, "quiet"))
+                    words = {"VERIFIED": "verified", "FALSE ASSUMPTION": "false"}
+                    self._result("claim", name, words.get(label, "unverified"), claim)
                     return verdict
 
                 verdicts = await asyncio.gather(*(checked(number, claim) for number, claim in enumerate(claims, 1)))
@@ -1652,7 +2008,7 @@ class Engine:
                         "Reissue any deferred calls that are still needed."
                     ),
                 })
-            elif (self.forks and self.requests_left >= _ACT_ON_REFLECTION
+            elif (self.forks and min(self.requests_left, self.total_requests_left) >= _ACT_ON_REFLECTION
                   # A final answer while a rerun check still fails is a stall too: the model gave up.
                   and (stall := self.stalls.stall() if calls else self.stalls.stopped())):
                 self.tree.save()
@@ -1665,18 +2021,23 @@ class Engine:
             if not claims and not calls:
                 return answer.strip()
 
+        if self.total_requests_left == 0:
+            raise TurnLimitError(f"Reached the {self.max_requests}-request total inference budget. "
+                                 "Send a follow-up to continue, or raise --max-requests.")
         raise TurnLimitError(f"Reached the {self.max_turns}-request limit before a final answer. Send a follow-up "
                              "such as \"continue\" to go on, or raise --max-turns.", report=await self._limit_report())
 
     async def _limit_report(self):
         """Ask once more, without tools, where the task stands. The request comes on top of the limit, so the work
         keeps all of its requests. Without a usable reply the turn stops without a report."""
+        if self.total_requests_left == 0:
+            return None
         self.tree.append({"role": "user", "content": _LIMIT_REPORT_PROMPT})
         self.tree.save()
         self.requests_left = 1
         try:
             message = await self._complete(self._messages(self.tree.head), [])
-        except ServerError:
+        except (ServerError, TurnLimitError):
             return None
         finally:
             self.requests_left = 0

@@ -45,7 +45,7 @@ class FakeServer:
 
     async def complete(self, model, messages, tools, max_tokens, *, response_format=None, temperature=0.0,
                        thinking=True, tool_choice=None, thinking_budget=None, reasoning_effort=None, session=None,
-                       on_text=None):
+                       on_text=None, on_usage=None):
         self.requests.append({
             "model": model,
             "max_tokens": max_tokens,
@@ -69,6 +69,8 @@ class FakeServer:
             return routed, None
         if not self.replies:
             raise AssertionError("Unexpected model request")
+        if on_usage:
+            on_usage({"prompt_tokens": 100, "completion_tokens": 5}, {"predicted_per_second": 9.5})
         reply = self.replies.pop(0)
         tokens = self.tokens.pop(0) if self.tokens else None
         if isinstance(reply, Exception):
@@ -155,7 +157,8 @@ def reflection_route(ideas=None, statuses=None, status="supported", facts="a.txt
 
 def make_engine(root, replies, *, max_turns=20, forks=True, verification=True, thinking="auto", moves_text=False,
                 tokens=None, context_size=None, thinking_budget=None, fork_effort=None, vision=False, challenge=False, route=None, fork_thinking_budget=None,
-                on_progress=None, max_tokens=256, fork_model=None, fork_vision=None):
+                on_progress=None, max_tokens=256, fork_model=None, fork_vision=None, max_requests=80, watch=None,
+                compact=False, fork_history=None, fork_context_size=None, learn=False):
     """Without `challenge`, scripted replies need no answers for the critics."""
     events = []
     tree = ConversationTree(Path(root) / ".refl" / "sessions", SYSTEM_PROMPT)
@@ -164,5 +167,7 @@ def make_engine(root, replies, *, max_turns=20, forks=True, verification=True, t
                     forks=forks, verification=verification, thinking=thinking, context_size=context_size,
                     thinking_budget=thinking_budget, fork_effort=fork_effort, vision=vision, challenge=challenge,
                     fork_thinking_budget=fork_thinking_budget,
-                    on_progress=on_progress, fork_model=fork_model, fork_vision=fork_vision)
+                    on_progress=on_progress, fork_model=fork_model, fork_vision=fork_vision,
+                    max_requests=max_requests, watch=watch, compact=compact, fork_history=fork_history,
+                    fork_context_size=fork_context_size, learn=learn)
     return engine, server, events

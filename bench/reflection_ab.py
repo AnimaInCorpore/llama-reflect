@@ -59,8 +59,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from refl.client import LlamaClient, ServerError  # noqa: E402
 from refl.transport import HttpClient  # noqa: E402
 from refl.engine import (  # noqa: E402
-    _EVIDENCE_PROMPT, _PROPOSAL_PROMPT, _VERIFY_PROMPT, SYSTEM_PROMPT, THINKING_MODES, Engine, TurnLimitError,
+    _EVIDENCE_PROMPT, _FACTS_EVIDENCE_PROMPT, _PROPOSAL_PROMPT, _VERIFY_PROMPT, SYSTEM_PROMPT, THINKING_MODES, Engine, TurnLimitError,
 )
+from refl.moderator import MODERATOR_PROMPT  # noqa: E402
 from refl.reflection import REFLECTION_PROMPT, ROLES, StallDetector  # noqa: E402
 from refl.tools import WorkspaceTools  # noqa: E402
 from refl.tree import ConversationTree  # noqa: E402
@@ -1256,6 +1257,7 @@ def materialize(task, workspace):
 
 def _branch(system):
     for prompt, branch in ((_VERIFY_PROMPT, "verification"), (_EVIDENCE_PROMPT, "verification"),
+                           (_FACTS_EVIDENCE_PROMPT, "verification"), (MODERATOR_PROMPT, "moderator"),
                            (REFLECTION_PROMPT, "reflection"), (_PROPOSAL_PROMPT, "reflection"),
                            (_JUDGE_PROMPT, "judge")):
         if system.startswith(prompt):
@@ -1406,6 +1408,7 @@ async def respond_after_stall(engine, task, max_turns, heat=0, roles=None):
     reason, _ = await seed_stall(engine, task)
     engine.tree.save()
     engine.requests_left = max_turns
+    engine.total_requests_left = engine.max_requests
     try:
         if engine.forks and reason:
             # Treat the seeded stall as the task's heat-th reflection, which raises the temperature.
@@ -1432,6 +1435,7 @@ async def respond_after_stall(engine, task, max_turns, heat=0, roles=None):
     finally:
         engine.track_strategy = False
         engine.requests_left = None
+        engine.total_requests_left = None
 
 
 async def run_arm(task, arm, workspace, args, fork_model=None):
@@ -1458,6 +1462,7 @@ async def run_arm(task, arm, workspace, args, fork_model=None):
             "prompt_tokens_processed": timings.get("prompt_n"),
             "completion_tokens": usage.get("completion_tokens"),
         })
+        (workspace / "requests.json").write_text(json.dumps(requests, indent=2), encoding="utf-8")
 
     events = []
     server = LlamaClient(HttpClient(args.url, headers=api_headers(), timeout=args.timeout, on_response=record))
@@ -1471,7 +1476,11 @@ async def run_arm(task, arm, workspace, args, fork_model=None):
     engine = Engine(server, model, WorkspaceTools(workspace), tree, args.max_turns, args.max_tokens,
                     lambda text: events.append([round(time.monotonic() - started, 1), text]), **ARMS[arm],
                     thinking=args.thinking, thinking_budget=args.thinking_budget,
-                    fork_effort=args.fork_effort, context_size=context_size, fork_model=fork_model)
+                    fork_effort=args.fork_effort, context_size=context_size, fork_model=fork_model,
+                    fork_thinking_budget=getattr(args, "fork_thinking_budget", None),
+                    max_requests=getattr(args, "max_requests", 80),
+                    # A task has no user to learn from, and the remember tool would change every prompt.
+                    learn=False)
     answer = None
     work = (respond_after_stall(engine, task, args.max_turns, args.heat, args.roles) if args.seeded
             else engine.respond(task.prompt))
@@ -1485,9 +1494,7 @@ async def run_arm(task, arm, workspace, args, fork_model=None):
     seconds = round(time.monotonic() - started, 1)
     tree.save()
     trajectory = analyse(tree)
-    for reflection in trajectory["reflection_details"]:
-        reflection["distinct"] = await distinct_ideas(server, model, proposals(reflection["message"]),
-                                                      args.max_tokens)
+    # Optional idea judging is a separate --judge run, outside the agent's inference budget and timing.
 
     passed, detail = task.check(workspace)
     by_branch = {}
@@ -1502,6 +1509,9 @@ async def run_arm(task, arm, workspace, args, fork_model=None):
         "thinking_budget": engine.thinking_budget,
         "fork_effort": engine.fork_effort,
         "fork_model": engine.fork_model,
+        "model": model,
+        "max_requests": engine.max_requests,
+        "fork_thinking_budget": engine.fork_thinking_budget,
         "passed": passed,
         "check": detail,
         "outcome": outcome,
@@ -1530,7 +1540,8 @@ def summarize(results, arms):
         stall = run["trajectory"]["first_stall"]
         details = run["trajectory"]["reflection_details"]
         roles = "; ".join(", ".join(detail["roles"]) for detail in details) or "-"
-        distinct = ", ".join(f"{detail.get('distinct')}/{len(detail['roles'])}" for detail in details) or "-"
+        distinct = ", ".join(f"{detail['distinct']}/{len(detail['roles'])}" for detail in details
+                             if detail.get("distinct") is not None) or "-"
         lines.append(
             f"| {run['task']} | {run['arm']} | {'yes' if run['passed'] else 'no'} | {run['outcome'][:40]} "
             f"| {requests.get('main', 0)}/{forks} | {stall['after_tool_results'] if stall else '-'} "
@@ -1553,6 +1564,11 @@ def summarize(results, arms):
 
 
 async def run(args):
+    if args.fork_model:
+        server = LlamaClient(HttpClient(args.url, headers=api_headers(), timeout=args.timeout))
+        listed = await server.models()
+        if args.fork_model not in listed or args.model not in listed:
+            raise SystemExit("Both --model and --fork-model must name models served by the router.")
     out = Path(args.out) if args.out else Path(tempfile.gettempdir()) / "refl-bench" / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     out.mkdir(parents=True, exist_ok=True)
@@ -1567,7 +1583,7 @@ async def run(args):
                 workspace = out / "workspaces" / f"{name}-{arm}-{repeat + 1}"
                 print(f"Running {name} with {arm} (repeat {repeat + 1})", flush=True)
                 with task_env(TASKS[name]):
-                    result = await run_arm(TASKS[name], arm, workspace, args)
+                    result = await run_arm(TASKS[name], arm, workspace, args, fork_model=args.fork_model)
                 result["repeat"] = repeat + 1
                 results.append(result)
                 print(f"  {'PASS' if result['passed'] else 'FAIL'} {result['outcome'][:80]} "
@@ -1632,10 +1648,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", default=os.environ.get("LLAMA_BASE_URL", "http://127.0.0.1:8080"))
     parser.add_argument("--model", help="model ID (default: first ID from /v1/models)")
+    parser.add_argument("--fork-model", help="model ID for reflection forks and their verifiers and moderator")
     parser.add_argument("--tasks", nargs="+", choices=list(TASKS), default=list(TASKS))
     parser.add_argument("--arms", nargs="+", choices=list(ARMS), default=["linear", "reflect"])
     parser.add_argument("--repeat", type=int, default=1, help="runs per task and arm (default: 1)")
     parser.add_argument("--max-turns", type=int, default=20, help="request budget per task (default: 20)")
+    parser.add_argument("--max-requests", type=int, default=80,
+                        help="total completion attempts per task across all branches (default: 80)")
     parser.add_argument("--max-tokens", type=int, default=4096, help="output tokens per request (default: 4096)")
     parser.add_argument("--timeout", type=int, default=300, help="seconds per model request (default: 300)")
     parser.add_argument("--deadline", type=int, default=900, help="seconds per task run (default: 900)")
@@ -1651,12 +1670,16 @@ def main():
                         help="thinking mode as in refl --thinking (default: auto)")
     parser.add_argument("--thinking-budget", type=int, metavar="N",
                         help="thinking tokens per request as in refl --thinking-budget (default: as in refl)")
+    parser.add_argument("--fork-thinking-budget", type=int, metavar="N",
+                        help="thinking tokens per fork request (default: as in refl)")
     parser.add_argument("--fork-effort", metavar="LEVEL",
                         help="reasoning effort for the forks as in refl --fork-effort (default: the template's)")
     parser.add_argument("--validate", action="store_true", help="check the fixtures and reference fixes only")
     parser.add_argument("--judge", metavar="RESULTS_DIR",
                         help="count distinct ideas in the reflections of an earlier run and exit")
     args = parser.parse_args()
+    if args.max_requests < 1:
+        parser.error("--max-requests must be positive")
     if args.roles and not args.seeded:
         parser.error("--roles applies to the seeded reflection, so it needs --seeded")
     if args.validate:

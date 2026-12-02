@@ -8,7 +8,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
-from refl.client import THINKING_BUDGET_MESSAGE, ContextLimitError, LlamaClient, ServerError, ServerProperties
+from refl.client import THINKING_BUDGET_MESSAGE, ContextLimitError, LlamaClient, ServerError, ServerProperties, TokenLimitError
 from refl.transport import HttpClient
 
 _REPLY = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Hi."}}]}
@@ -63,6 +63,22 @@ def serve(handler, use, **options):
 
 
 class ClientTest(unittest.TestCase):
+    def test_slot_queries_name_the_router_model(self):
+        seen = []
+
+        def handler(request):
+            seen.append((request.path, request.params))
+            if request.params.get("model") != "fork model":
+                return 400, {"error": "model required"}
+            return 200, [{"id": 0, "is_processing": True}, {"id": 1, "is_processing": False}]
+
+        async def use(client):
+            self.assertEqual(await client.slots("fork model"), (2, 1))
+            self.assertEqual(len(await client.slot_stats("fork model")), 2)
+
+        serve(handler, use)
+        self.assertEqual(seen, [("/slots", {"model": "fork model"})] * 2)
+
     def test_properties_report_the_context_the_build_and_the_effort_levels(self):
         seen = []
 
@@ -180,16 +196,19 @@ class ClientTest(unittest.TestCase):
                                    "function": {"name": "read_file", "arguments": "{\"pa"}}]}),
             event({"tool_calls": [{"index": 0, "function": {"arguments": "th\": \"a.txt\"}"}}]}),
             event({}, finish="tool_calls", usage={"prompt_tokens": 40, "completion_tokens": 9, "total_tokens": 49}),
+            'data: {"choices": [], "timings": {"predicted_per_second": 9.5}}\n\n',
             "data: [DONE]\n\n",
         ])
-        payloads, pieces = [], []
+        payloads, pieces, counted = [], [], []
 
         def handler(request):
             payloads.append(request.json)
             return 200, stream, "text/event-stream"
 
         message, tokens = serve(handler, lambda client: client.complete(
-            "qwen", [], [], 64, on_text=lambda kind, text: pieces.append((kind, text))))
+            "qwen", [], [], 64, on_text=lambda kind, text: pieces.append((kind, text)),
+            on_usage=lambda usage, timings: counted.append((usage["prompt_tokens"], timings))))
+        self.assertEqual(counted, [(40, {"predicted_per_second": 9.5})])
         self.assertEqual((payloads[0]["stream"], payloads[0]["stream_options"]), (True, {"include_usage": True}))
         self.assertEqual(pieces, [("thinking", "Read "), ("thinking", "it."), ("writing", "Reading."),
                                   ("tool", "{\"pa"), ("tool", "th\": \"a.txt\"}")])
@@ -197,6 +216,15 @@ class ClientTest(unittest.TestCase):
                                    "tool_calls": [{"id": "c1", "type": "function", "function": {
                                        "name": "read_file", "arguments": "{\"path\": \"a.txt\"}"}}]})
         self.assertEqual(tokens, 49)
+
+    def test_a_cut_off_reply_carries_the_tokens_that_tell_why(self):
+        usage = {"prompt_tokens": 500, "completion_tokens": 12, "total_tokens": 512}
+        reply = {"choices": [{"message": {"role": "assistant", "content": "Half"}, "finish_reason": "length"}],
+                 "usage": usage}
+
+        with self.assertRaises(TokenLimitError) as raised:
+            serve(lambda request: (200, reply), lambda client: client.complete("qwen", [], [], 64))
+        self.assertEqual((raised.exception.prompt_tokens, raised.exception.reply_tokens), (500, 12))
 
     def test_a_streamed_request_that_does_not_fit_still_raises_the_context_error(self):
         def handler(request):

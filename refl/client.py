@@ -17,14 +17,24 @@ class ServerError(RuntimeError):
 
 
 class TokenLimitError(ServerError):
-    """A reply that reached the output token limit before it was complete."""
+    """A reply that was cut off before it was complete: at its output token limit, or, on llama-server, at the end
+    of the slot's context. The server's token counts tell which."""
+
+    def __init__(self, message, *, prompt_tokens=None, reply_tokens=None):
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
+        self.reply_tokens = reply_tokens
 
 
 class ContextLimitError(ServerError):
     """A request that does not fit in the context of a llama-server slot."""
 
-    def __init__(self, tokens, n_ctx, advice="", *, reply_tokens=None):
-        if reply_tokens is None:
+    def __init__(self, tokens, n_ctx, advice="", *, reply_tokens=None, filled=False):
+        if filled:
+            # llama-server accepted the request and cut its reply off at the end of the context.
+            message = (f"The conversation takes {tokens:,} of the {n_ctx:,} tokens of context per slot, which "
+                       f"leaves too little for the reply.")
+        elif reply_tokens is None:
             message = (f"The request needs {tokens:,} tokens, but llama-server holds {n_ctx:,} tokens of context "
                        f"per slot.")
         else:
@@ -69,11 +79,12 @@ def _pieces(event):
 
 def _assemble(events):
     """Join the events of a streamed reply into the response that the same request without streaming gets."""
-    content, reasoning, calls, finish, usage = [], [], {}, None, None
+    content, reasoning, calls, finish, usage, timings = [], [], {}, None, None, None
     for event in events:
         if not isinstance(event, dict):
             continue
         usage = event.get("usage") or usage
+        timings = event.get("timings") or timings
         for choice in event.get("choices") or []:
             if not isinstance(choice, dict):
                 continue
@@ -98,6 +109,8 @@ def _assemble(events):
     data = {"choices": [{"message": message, "finish_reason": finish}]}
     if usage is not None:
         data["usage"] = usage
+    if timings is not None:
+        data["timings"] = timings
     return data
 
 
@@ -181,17 +194,17 @@ class LlamaClient:
             vision=vision if isinstance(vision := modalities.get("vision"), bool) else None,
         )
 
-    async def slots(self):
-        slots = await self._request("GET", "/slots", timeout=5)
+    async def slots(self, model=None):
+        slots = await self.slot_stats(model)
         if not isinstance(slots, list) or not all(
             isinstance(slot, dict) and isinstance(slot.get("is_processing"), bool) for slot in slots
         ):
             raise ServerError("Unexpected /slots response")
         return len(slots), sum(slot["is_processing"] for slot in slots)
 
-    async def slot_stats(self):
+    async def slot_stats(self, model=None):
         """What /slots reports about each slot, such as whether it is busy and the tokens it generated."""
-        slots = await self._request("GET", "/slots", timeout=5)
+        slots = await self._request("GET", "/slots", params={"model": model} if model else None, timeout=5)
         if not isinstance(slots, list):
             raise ServerError("Unexpected /slots response")
         return slots
@@ -226,11 +239,12 @@ class LlamaClient:
 
     async def complete(self, model, messages, tools, max_tokens, *, response_format=None, temperature=0.0,
                        thinking=True, tool_choice=None, thinking_budget=None, reasoning_effort=None, session=None,
-                       on_text=None):
+                       on_text=None, on_usage=None):
         """Return the assistant message and the tokens the request used in the context, or None for those.
 
         With `on_text`, the reply streams, and each piece goes to on_text(kind, text) as it arrives: kind is
-        thinking, writing, or tool. The returned message is the same as without streaming.
+        thinking, writing, or tool. The returned message is the same as without streaming. on_usage(usage, timings)
+        gets the server's token counts and speeds of a reply, also of one cut off at its token limit.
         """
         payload = {
             "model": model,
@@ -267,13 +281,20 @@ class LlamaClient:
             payload["stream_options"] = {"include_usage": True}
         data = await self._request("POST", "/v1/chat/completions", json=payload, headers=headers,
                                    on_event=relay if on_text is not None else None)
+        if on_usage is not None and isinstance(data, dict):
+            usage, timings = data.get("usage"), data.get("timings")
+            on_usage(usage if isinstance(usage, dict) else {}, timings if isinstance(timings, dict) else {})
         try:
             choice = data["choices"][0]
             message = choice["message"]
         except (KeyError, IndexError, TypeError) as error:
             raise ServerError("Invalid chat completion response") from error
         if choice.get("finish_reason") == "length":
-            raise TokenLimitError("Completion reached its token limit. Increase --max-tokens.")
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            counts = [usage.get(key) for key in ("prompt_tokens", "completion_tokens")]
+            prompt, reply = [count if isinstance(count, int) else None for count in counts]
+            raise TokenLimitError("Completion reached its token limit. Increase --max-tokens.",
+                                  prompt_tokens=prompt, reply_tokens=reply)
         if not isinstance(message, dict) or message.get("role") != "assistant":
             raise ServerError("Expected an assistant message in the chat completion")
         usage = data.get("usage")

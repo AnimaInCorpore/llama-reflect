@@ -30,6 +30,16 @@ class StatusBarTest(unittest.TestCase):
         self.assertRegex(header, r"^◆ Plan check 0:00 · critics 4/6 · verifiers 1/2 · 180 tokens, 70 tok/s · "
                                  r"2/3 slots busy · total 0:00$")
 
+    def test_a_brief_panel_keeps_to_one_status_line(self):
+        bar = panel(brief=True)
+        bar.progress(phase="Reflection", reviewers=(1, 3))
+        bar.progress(actor=("Analogy", "reading a.py", "work"))
+        bar.progress(stream=("Analogy", "thinking", 30, 9.0, "the loop"))
+        bar.observe([{"is_processing": True}])
+        rows = bar.lines(width=200)
+        self.assertEqual(len(rows), 1)
+        self.assertRegex(rows[0][0], r"^◆ Reflection 0:00 · reviewers 1/3 · 30 tokens, 9 tok/s · total 0:00$")
+
     def test_each_actor_gets_a_line_in_the_style_of_its_tone(self):
         bar = panel()
         bar.progress(phase="Plan check")
