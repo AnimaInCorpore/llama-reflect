@@ -9,7 +9,7 @@ from .challenge import REQUESTS as CHALLENGE_REQUESTS
 from .challenge import SIMPLIFIER, SIMPLIFY_ANSWER_PROMPT, SIMPLIFY_PROMPT
 from .challenge import answer_schema, format_objection, format_simplification, objection_of, simplification_of
 from .challenge import SMALL_EDIT_CHARS, SMALL_EDIT_LINES, simplification_claim, simplify_schema, small_edit
-from .client import THINKING_BUDGET_MESSAGE, ContextLimitError, ServerError, TokenLimitError
+from .client import BUDGET_ENDINGS, ContextLimitError, ServerError, TokenLimitError
 from . import lessons
 from .context import CHARS_PER_TOKEN, COMPACT_SHARE, FORK_HISTORY, KEPT_SHARE, SUMMARY_HEADER
 from .context import characters, diary, latest, shorten, shorten_point, step_lines, tail_start, without_old_thinking
@@ -1062,7 +1062,7 @@ class Engine:
         if not fork and not summing and isinstance(reasoning, str) and reasoning.strip():
             # The main branch's thinking, shown when its reply arrives. Requests do not stream, so not sooner.
             self.on_tool("Thinking\n" + reasoning.strip())
-        if thinking and isinstance(reasoning, str) and reasoning.rstrip().endswith(THINKING_BUDGET_MESSAGE):
+        if thinking and isinstance(reasoning, str) and reasoning.rstrip().endswith(BUDGET_ENDINGS):
             self.on_tool(f"Thinking stopped at its budget of {budget:,} tokens")
         if not fork and not summing and tokens:
             self.main_tokens = tokens

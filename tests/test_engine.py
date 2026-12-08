@@ -801,10 +801,14 @@ class EngineTest(unittest.TestCase):
         self.assertIsNone(server.requests[0]["thinking_budget"])
 
     def test_a_thinking_block_cut_at_its_budget_is_reported(self):
-        cut = {**text("Done."), "reasoning_content": f"Let me think about it.\n\n{THINKING_BUDGET_MESSAGE}\n"}
-        engine, _, events = make_engine(self.root, [cut], forks=False, thinking_budget=100)
-        self.assertEqual(asyncio.run(engine.respond("hi")), "Done.")
-        self.assertIn("Thinking stopped at its budget of 100 tokens", events)
+        # llama-server writes the sentence that the request names, and Basalt writes its own.
+        for ending in (f"{THINKING_BUDGET_MESSAGE}\n",
+                       "I have thought about this long enough; time to give my answer."):
+            with self.subTest(ending=ending):
+                cut = {**text("Done."), "reasoning_content": f"Let me think about it.\n\n{ending}"}
+                engine, _, events = make_engine(self.root, [cut], forks=False, thinking_budget=100)
+                self.assertEqual(asyncio.run(engine.respond("hi")), "Done.")
+                self.assertIn("Thinking stopped at its budget of 100 tokens", events)
 
     def test_fork_effort_applies_to_verifiers_only(self):
         engine, server, _ = make_engine(self.root, [

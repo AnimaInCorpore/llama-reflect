@@ -6,6 +6,8 @@ from .transport import ReplyTimeout, TransportError
 
 # Text that llama-server writes at the end of a thinking block that used up its budget.
 THINKING_BUDGET_MESSAGE = "Thinking budget reached. I will act on the best plan so far."
+# Basalt writes its own sentence there and ignores the one that a request names.
+BUDGET_ENDINGS = (THINKING_BUDGET_MESSAGE, "I have thought about this long enough; time to give my answer.")
 
 # Basalt's reply to a request that does not fit. Unlike llama-server, it counts max_tokens against the context.
 _BASALT_CONTEXT_ERROR = re.compile(
