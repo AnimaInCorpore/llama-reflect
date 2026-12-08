@@ -23,6 +23,9 @@ class FakeServer:
         self.route = route
         self.tokens = list(tokens or [])
         self.requests = []
+        # The moderator's requests that pick reflectors, apart from the others. Unless the route answers one, it
+        # picks nothing, so the engine takes its own order of roles.
+        self.picks = []
         # True renders an assistant's text after its tool results, like Gemma 4's template. None has no
         # /apply-template endpoint.
         self.moves_text = moves_text
@@ -46,7 +49,7 @@ class FakeServer:
     async def complete(self, model, messages, tools, max_tokens, *, response_format=None, temperature=0.0,
                        thinking=True, tool_choice=None, thinking_budget=None, reasoning_effort=None, session=None,
                        on_text=None, on_usage=None):
-        self.requests.append({
+        request = {
             "model": model,
             "max_tokens": max_tokens,
             "system": messages[0]["content"],
@@ -60,8 +63,12 @@ class FakeServer:
             "reasoning_effort": reasoning_effort,
             "session": session,
             "streamed": on_text is not None,
-        })
-        routed = self.route(self.requests[-1]) if self.route else None
+        }
+        picking = request["system"].startswith("You pick the reflectors")
+        (self.picks if picking else self.requests).append(request)
+        routed = self.route(request) if self.route else None
+        if routed is None and picking:
+            routed = text("{}")
         if routed is not None:
             if isinstance(routed, Exception):
                 raise routed
@@ -110,10 +117,17 @@ def decision(role="Diagnosis", reason="It explains the failures.", first_step="R
     return text(json.dumps({"role": role, "reason": reason, "first_step": first_step}))
 
 
+def picked(*reflectors):
+    """The moderator's pick of reflectors. Each is a role name, or (role, question, steps)."""
+    entries = [(entry, "", []) if isinstance(entry, str) else entry for entry in reflectors]
+    return text(json.dumps({"reflectors": [{"role": role, "question": question, "steps": steps}
+                                           for role, question, steps in entries]}))
+
+
 def reflection_route(ideas=None, statuses=None, status="supported", facts="a.txt line 1 says a", choose=None):
     """Answer reflection reviewers, the verifiers of their facts, and the moderator by content.
 
-    `ideas` maps a role to its proposal, and other roles propose "<role> idea". `facts` is every idea's facts,
+    `ideas` maps a role to its hint, and other roles give "<role> idea". `facts` is every idea's facts,
     or a dict from role to facts. The verdict is the status of the first word of `statuses` in the facts, or
     `status`. The moderator chooses the role `choose`, or the first idea it is shown, and answers in plain
     text for "invalid".
@@ -129,13 +143,11 @@ def reflection_route(ideas=None, statuses=None, status="supported", facts="a.txt
         properties = ((request["response_format"] or {}).get("schema") or {}).get("properties", {})
         if system.startswith(REFLECTION_PROMPT) and request["tools"]:
             return text("Nothing to read.")
-        if "proposal" in properties:
+        if "hint" in properties:
             role = system.split("Your role: ")[1].split(".")[0]
-            answer = {"proposal": (ideas or {}).get(role, f"{role} idea"),
+            answer = {"hint": (ideas or {}).get(role, f"{role} idea"),
                       "facts": facts.get(role, "") if isinstance(facts, dict) else facts,
-                      "basis": "it fits", "cost": "one command", "fails_if": "nothing changes"}
-            if "abstraction" in properties:
-                answer["abstraction"] = "parts and a goal"
+                      "check": "run the check"}
             return text(json.dumps(answer))
         if system.startswith("You are Reflect's read-only verifier"):
             return call("grep_search", pattern=".", path=".")
@@ -158,7 +170,7 @@ def reflection_route(ideas=None, statuses=None, status="supported", facts="a.txt
 def make_engine(root, replies, *, max_turns=20, forks=True, verification=True, thinking="auto", moves_text=False,
                 tokens=None, context_size=None, thinking_budget=None, fork_effort=None, vision=False, challenge=False, route=None, fork_thinking_budget=None,
                 on_progress=None, max_tokens=256, fork_model=None, fork_vision=None, max_requests=80, watch=None,
-                compact=False, fork_history=None, fork_context_size=None, learn=False):
+                compact=False, fork_context_size=None, learn=False):
     """Without `challenge`, scripted replies need no answers for the critics."""
     events = []
     tree = ConversationTree(Path(root) / ".refl" / "sessions", SYSTEM_PROMPT)
@@ -168,6 +180,6 @@ def make_engine(root, replies, *, max_turns=20, forks=True, verification=True, t
                     thinking_budget=thinking_budget, fork_effort=fork_effort, vision=vision, challenge=challenge,
                     fork_thinking_budget=fork_thinking_budget,
                     on_progress=on_progress, fork_model=fork_model, fork_vision=fork_vision,
-                    max_requests=max_requests, watch=watch, compact=compact, fork_history=fork_history,
-                    fork_context_size=fork_context_size, learn=learn)
+                    max_requests=max_requests, watch=watch, compact=compact, fork_context_size=fork_context_size,
+                    learn=learn)
     return engine, server, events

@@ -223,36 +223,26 @@ class CompactionTest(unittest.TestCase):
         self.assertTrue(server.requests[-1]["messages"][1]["content"].startswith(SUMMARY_HEADER))
 
 
-class ForkHistoryTest(unittest.TestCase):
+class ReflectorViewTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         (self.root / "big.txt").write_text("x" * 3000 + "\n", encoding="utf-8")
 
-    def verifier_view(self, fork_history):
+    def test_a_verifier_sees_only_its_claim(self):
         replies = [call("read_file", path="big.txt"), call("read_file", path="big.txt"),
                    text("<verify>big.txt starts with x</verify>"), text("Done.")]
-        engine, server, _ = make_engine(self.root, replies, route=reflection_route(), fork_history=fork_history)
+        engine, server, _ = make_engine(self.root, replies, route=reflection_route(), learn=True)
+        engine.remember("Prefer tabs.")
         self.assertEqual(asyncio.run(engine.respond("Read it.")), "Done.")
         first = next(request for request in server.requests
                      if request["system"].startswith("You are Reflect's read-only verifier"))
-        return engine, first["messages"]
-
-    def test_a_fork_gets_one_line_per_older_step_of_a_long_conversation(self):
-        engine, messages = self.verifier_view(500)
-        # The system prompt, what stands for the older steps, the reply with the claim, and the verifier's task.
-        self.assertEqual([message["role"] for message in messages], ["system", "user", "assistant", "user"])
-        older = messages[1]["content"]
-        for part in (SUMMARY_HEADER, "1. Read it.", "- read_file big.txt -> 1: x", engine.diary_path):
-            self.assertIn(part, older)
-        self.assertLess(len(older), 1500)
-        self.assertIn("Claim to check: big.txt starts with x", messages[-1]["content"])
-
-    def test_a_fork_gets_a_short_conversation_whole(self):
-        for fork_history in (100_000, None):
-            _, messages = self.verifier_view(fork_history)
-            self.assertEqual(sum(message["role"] == "tool" for message in messages), 2)
+        self.assertEqual([message["role"] for message in first["messages"]], ["system", "user"])
+        self.assertIn("Claim to check: big.txt starts with x", first["messages"][1]["content"])
+        sent = "".join(str(message["content"]) for message in first["messages"])
+        for left_out in ("Read it.", "xxxx", "Prefer tabs."):
+            self.assertNotIn(left_out, sent)
 
 
 class LessonTest(unittest.TestCase):
@@ -284,7 +274,8 @@ class LessonTest(unittest.TestCase):
         engine, server, _ = make_engine(self.root, replies, route=reflection_route(), learn=True)
         asyncio.run(engine.respond("Check it."))
         for request in server.requests:
-            if not request["system"].startswith("Compare the exact claim"):
+            # A verifier checks one claim against the files, so it gets nothing else.
+            if not request["system"].startswith(("Compare the exact claim", "You are Reflect's read-only verifier")):
                 self.assertIn(f"- {lesson}", request["system"])
 
     def test_without_lessons_there_is_no_tool_and_no_file(self):

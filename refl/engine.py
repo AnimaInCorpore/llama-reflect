@@ -11,15 +11,17 @@ from .challenge import answer_schema, format_objection, format_simplification, o
 from .challenge import SMALL_EDIT_CHARS, SMALL_EDIT_LINES, simplification_claim, simplify_schema, small_edit
 from .client import BUDGET_ENDINGS, ContextLimitError, ServerError, TokenLimitError
 from . import lessons
-from .context import CHARS_PER_TOKEN, COMPACT_SHARE, FORK_HISTORY, KEPT_SHARE, SUMMARY_HEADER
-from .context import characters, diary, latest, shorten, shorten_point, step_lines, tail_start, without_old_thinking
-from .reflection import BREVITY_RULE, FACTS_RULE, GOAL_RULE, HONESTY_RULE, MANUAL, MAX_FACTS, REFLECTION_PROMPT
+from .context import CHARS_PER_TOKEN, COMPACT_SHARE, KEPT_SHARE, SUMMARY_HEADER
+from .context import characters, cut, diary, latest, shorten, shorten_point, step_lines, tail_start
+from .context import without_old_thinking
+from .reflection import BREVITY_RULE, FACTS_RULE, GOAL_RULE, HINT_RULE, HONESTY_RULE, MANUAL, MAX_FACTS
+from .reflection import REFLECTION_PROMPT
 from .reflection import BOOKWORM, MENTOR, MENTOR_FOCUS, MENTOR_REQUESTS, Role, StallDetector
 from .web import FETCH_TOOL, fetch_page, saved_sources
 from .githistory import HISTORY_NAMES, HISTORY_TOOLS, History
-from .reflection import WISE_GUY, WISE_GUY_FOCUS
-from .moderator import CHECK_PROMPT, CHECK_SCHEMA, CHOICE_PROMPT, MODERATOR_PROMPT, RULING_PROMPT
-from .moderator import case, choice_schema, ruling_schema, rulings_of
+from .reflection import ROLES, WHEN, WISE_GUY, WISE_GUY_FOCUS
+from .moderator import CHOICE_PROMPT, MODERATOR_PROMPT, RULING_PROMPT
+from .moderator import SELECT_PROMPT, case, choice_schema, ruling_schema, rulings_of, select_schema, selection_of
 from .reflection import REQUESTS as REFLECTION_REQUESTS
 from .style import CHAT_MARK
 from .tools import TOOLS
@@ -45,24 +47,6 @@ def _scratch(path):
     return len(parts) > 1 and parts[0].startswith(".") and parts[0] not in _PROJECT_FOLDERS
 
 
-def _without_images(messages, main):
-    """Leave out the images of the main branch's view_image results, of the messages where `main` is true.
-
-    A fork judges the plan or a claim and does not need the pixels. In a real session, every critic and verifier
-    request carried a 600 KB screenshot. The fork can look at the image itself with view_image.
-    """
-    stripped = []
-    for message, on_main in zip(messages, main):
-        if on_main and message["role"] == "tool" and tool_image(message.get("content")):
-            result = json.loads(message["content"])
-            result.pop("image")
-            result["output"] = (f"{result.get('output', '')}\n[The image went to the main branch. Use view_image to "
-                                f"look at it yourself.]").strip()
-            message = {**message, "content": json.dumps(result, ensure_ascii=False)}
-        stripped.append(message)
-    return stripped
-
-
 def _elapsed(start):
     seconds = round(time.monotonic() - start)
     return f"{seconds} s" if seconds < 60 else f"{seconds // 60} min {seconds % 60} s"
@@ -81,7 +65,8 @@ _PROMPT_START = (
 )
 _VERIFICATION_INSTRUCTION = (
     "On the main branch, before acting on an unchecked assumption about a file, API, or config key, "
-    "emit <verify>specific claim</verify> and wait for the verification verdict. "
+    "emit <verify>specific claim</verify> and wait for the verification verdict. The verifier sees only the claim, "
+    "so name the file it is about. "
 )
 _PROMPT_END = (
     "Prefer existing tools for mechanical work. "
@@ -95,20 +80,19 @@ _NO_VERIFY_PROMPT = _PROMPT_START + _PROMPT_END
 _VERIFY_TAG = re.compile(r"<verify>(.*?)</verify>", re.DOTALL | re.IGNORECASE)
 _READ_ONLY_NAMES = {"read_file", "grep_search", "view_image"}
 _READ_ONLY_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] in _READ_ONLY_NAMES]
-_MENTOR_ROLE = Role(MENTOR, "mentor", MENTOR_FOCUS, tools=True, brief=False)
-_WISE_GUY_ROLE = Role(WISE_GUY, "mentor", WISE_GUY_FOCUS, tools=True, brief=False)
+_MENTOR_ROLE = Role(MENTOR, "mentor", MENTOR_FOCUS)
+_WISE_GUY_ROLE = Role(WISE_GUY, "mentor", WISE_GUY_FOCUS)
 _WISE_GUY_PROMPT = (
     "You are a read-only mentor helping a coding task that stalled. Find how the project, or its sibling, solved "
     "a problem like this before: start with a search_history call, and open the most promising commit with "
-    "show_commit. Give one concrete next action that the past solution supports, the commits behind it, and a "
-    "check the main branch can run to see progress. " + GOAL_RULE + " " + HONESTY_RULE
+    "show_commit. Then give one hint that the past solution supports, and the commits behind it. "
+    + HINT_RULE + " " + GOAL_RULE + " " + HONESTY_RULE
 )
 _MENTOR_PROMPT = (
     "You are a read-only mentor helping a coding task that stalled. Find the outside knowledge the stalled step "
     "lacks: start with a fetch_url call for the page most likely to hold it, and read further in the saved copy "
-    "with read_file if you need to. Give one concrete next action that the knowledge supports, the quotes "
-    "behind it, and a check the main branch can run to see progress. " + FACTS_RULE + " " + GOAL_RULE + " "
-    + HONESTY_RULE
+    "with read_file if you need to. Then give one hint that the knowledge supports, and the quotes behind it. "
+    + HINT_RULE + " " + FACTS_RULE + " " + GOAL_RULE + " " + HONESTY_RULE
 )
 # The mentors' extra tools and evidence prompt. A mentor gets two evidence requests instead of one, so it can read
 # further in what it found.
@@ -117,6 +101,7 @@ _BASH_TOOLS =[tool for tool in TOOLS if tool["function"]["name"] == "bash"]
 # Requests of the turn that a reflection needs: the decision, one step on it, and a final check. The reviewers
 # and their verifiers have a budget of their own.
 _ACT_ON_REFLECTION = 3
+# How the messages that Reflect adds begin. Some are of earlier versions, for resumed sessions.
 _ENGINE_PROMPTS = ("Verification results", "Reflection results", "Plan challenge", "Not followed yet",
                    "For the user", "Run the smoke check now.", "Carry out the moderator's plan now", "Carry out the revised plan now", "Your last reply reached the limit",
                    "This is the final request", "The request limit of this turn is reached", "Budget:",
@@ -203,7 +188,7 @@ _VERDICT_SCHEMA = {
     },
 }
 _VERIFY_PROMPT = (
-    "You are Reflect's read-only verifier. Earlier messages provide context. Check only the latest claim. "
+    "You are Reflect's read-only verifier. Check only the claim. "
     "Start with a tool call to read_file for a named file or grep_search for a narrow search. "
     "Your tool results will be used to decide the verdict."
 )
@@ -266,22 +251,27 @@ def _facts_verdict_schema(count):
             "additionalProperties": False,
         },
     }
-_PROPOSAL_PROMPT = (
-    "You are a read-only reviewer helping a coding task that stalled. Answer in your role. In proposal, give "
-    "one concrete next action that does not contradict the task's stated requirements, or leave it empty if the "
-    "evidence supports none. In facts, list up to three facts in the workspace as it is now that the proposal "
-    "rests on, most important first, each one line with file and line. A verifier checks each on its own. In basis, give the reasoning, known technique, or analogy that connects those "
-    "facts to the proposal. In cost, say what trying it takes. In fails_if, give the result that would show it "
-    "did not work. " + BREVITY_RULE + " " + FACTS_RULE + " " + GOAL_RULE + " " + HONESTY_RULE
+
+
+_HINT_PROMPT = (
+    "You are a read-only reviewer helping a coding task that stalled. Answer in your role. In hint, say in one "
+    "sentence of at most 40 words what the main branch could look at or try, without contradicting the task's "
+    "stated requirements, or leave it empty if the evidence supports none. In facts, list up to three facts in the "
+    "workspace as it is now that the hint rests on, most important first, each one line with file and line. A "
+    "verifier checks each on its own. In check, name one command or read whose result shows whether the hint "
+    "holds. " + HINT_RULE + " " + BREVITY_RULE + " " + FACTS_RULE + " " + GOAL_RULE + " " + HONESTY_RULE
 )
-_FIELD_LABELS = {"abstraction": "Abstract form", "facts": "Facts", "basis": "Basis", "cost": "Cost",
-                 "fails_if": "Fails if"}
+_HINT_FIELDS = ("hint", "facts", "check")
+# Characters of a hint and of its check that reach the main branch. Cut as one line of 800 characters, the last
+# fields of a long answer never arrived.
+_HINT_CHARS = 300
+_CHECK_CHARS = 200
 _AFTER_REFLECTION = (
-    "A verifier confirmed the facts behind each idea in this workspace. Start with the idea that explains the "
-    "most of what you observed, run its check, and act on what it shows. Do not go back to the edits or "
-    "commands you repeated before this reflection. For a localized fix, read only the lines you need "
-    "and make a targeted edit. Preserve unrelated code and keep the final request for rerunning the check that "
-    "showed the problem."
+    "These are hints from read-only reviewers, not instructions. A verifier confirmed the facts they name, not what "
+    "they conclude, so follow a hint only as far as your own evidence supports it. Do not go back to the edits or "
+    "commands you repeated before this reflection. For a localized fix, read only the lines you need and make a "
+    "targeted edit. Preserve unrelated code and keep the final request for rerunning the check that showed the "
+    "problem."
 )
 # Without a proven idea, the note must not claim one. In one session, it said a verifier had confirmed the facts
 # behind each idea right after saying that no idea had any.
@@ -289,35 +279,39 @@ _NOTHING_PROVEN = (
     "Take the observed stall itself as the finding. Run a check that shows its cause before you change more, and "
     "do not go back to the edits or commands you repeated before this reflection."
 )
-_CARRY_OUT = "Carry out the moderator's plan now, starting with its first step."
-_FOLLOW_REQUEST = (
-    "Revise your plan so that it follows each of these findings and still serves the user's request. Then give "
-    "the first step of the revised plan. Do not call tools in this reply."
-)
-_NOT_FOLLOWED_REQUEST = (
-    "The moderator found that your revised plan does not follow its rulings yet: {reason} Revise the plan so "
-    "that it does and still serves the user's request. Then give the first step. Do not call tools in this reply."
-)
-# When a confirmed fact conflicts with the request as stated, or the plan cannot follow the rulings, the user
-# decides how the request is meant.
-_ASK_USER_REQUEST = (
-    "Do not make the change. Write a short message to the user instead. Say what you were about to do and the "
-    "confirmed fact that stands against it. Then ask one or two precise questions about how the user wants the "
-    "request specified, with the options you see. Do not call tools in this reply."
-)
-_AFTER_CHALLENGE = "Carry out the revised plan now. Reissue the deferred calls that are still needed."
+# After a plan challenge. The main branch decides: a finding never blocks its change or makes it ask the user.
+_REISSUE = "Reissue the deferred calls that are still needed."
+_AFTER_CHALLENGE = ("Weigh them yourself: change your plan where you agree, and reissue the deferred calls that are "
+                    "still needed.")
+_CONFLICT_NOTE = "These may conflict with the request as stated. If one does, ask the user before you change anything"
+# At most this many reflectors does the moderator pick for a stall, and for a plan.
+_MOST_REVIEWERS = 3
+_MOST_CRITICS = 4
+# What a reflector gets of the main conversation: the user's latest requests, what the main branch said last, and
+# its latest actions with their results, the end of a long one included, where errors usually are. It reads
+# anything else itself, in the workspace or in the diary.
+_BRIEF_REQUESTS = 3
+_BRIEF_SAID = 3
+_BRIEF_ACTIONS = 8
+# The characters of a remark or an earlier request, and those of the start and the end that the latest request, a
+# result, and a planned change keep.
+_SAID_CHARS = 300
+_REQUEST_ENDS = (1000, 500)
+_RESULT_ENDS = (200, 600)
+_CHANGE_ENDS = (2000, 1000)
+# How the result of a call that was held back for a check begins.
+_DEFERRED = "Error: Tool call deferred."
 
 
-def _proposal_schema(fields):
-    properties = {field: {"type": "string"} for field in fields}
-    if "facts" in properties:
-        properties["facts"] = {"type": "array", "items": {"type": "string"}, "maxItems": MAX_FACTS}
+def _hint_schema():
+    properties = {field: {"type": "string"} for field in _HINT_FIELDS}
+    properties["facts"] = {"type": "array", "items": {"type": "string"}, "maxItems": MAX_FACTS}
     return {
         "type": "json_object",
         "schema": {
             "type": "object",
             "properties": properties,
-            "required": list(fields),
+            "required": list(_HINT_FIELDS),
             "additionalProperties": False,
         },
     }
@@ -332,14 +326,13 @@ def _facts_of(answer):
             if line.strip(" .").lower() not in ("", "none", "unverified", "unknown")][:MAX_FACTS]
 
 
-def _format_proposal(answer):
+def _format_hint(answer):
     """Turn a structured reviewer answer into one line for the main branch."""
-    parts = [" ".join(answer["proposal"].split())]
-    for field, label in _FIELD_LABELS.items():
-        value = answer.get(field, "")
-        value = " ".join(("; ".join(map(str, value)) if isinstance(value, list) else str(value)).split())
-        if value:
-            parts.append(f"{label}: {value}")
+    parts = [_short(answer.get("hint") or "", _HINT_CHARS)]
+    if facts := "; ".join(_facts_of(answer)):
+        parts.append(f"Facts: {facts}")
+    if check := _short(answer.get("check") or "", _CHECK_CHARS):
+        parts.append(f"Check: {check}")
     return " ".join(part if part.endswith((".", "?", "!")) else part + "." for part in parts)
 
 
@@ -356,6 +349,11 @@ def default_thinking_budget(max_tokens):
     An answer can be long: writing a 5 KB SVG file took a 27B model about 2,600 tokens.
     """
     return max_tokens // 2
+
+
+def _capped(budget, cap):
+    """A thinking budget within `cap`. A negative one sets no limit of its own."""
+    return cap if budget < 0 else min(budget, cap)
 
 
 class TurnLimitError(RuntimeError):
@@ -406,6 +404,25 @@ def _action(function):
         return (f"{summary} (replaced \"{_excerpt(args.get('old_text'), 120)}\" "
                 f"with \"{_excerpt(args.get('new_text'), 180)}\")")
     return summary
+
+
+def _planned_change(calls):
+    """The held-back edits with their text, for the critics and the verifiers of their objections."""
+    changes = []
+    for call in calls:
+        function = call["function"]
+        if function["name"] not in EDIT_TOOLS:
+            continue
+        try:
+            args = json.loads(function["arguments"])
+        except (TypeError, ValueError):
+            args = None
+        args = args if isinstance(args, dict) else {}
+        texts = ([("Replace", args.get("old_text")), ("With", args.get("new_text"))]
+                 if function["name"] == "edit_file" else [("Content", args.get("content"))])
+        changes.append("\n".join([_call_summary(function), *(
+            f"{label}:\n{cut(str(value or ''), *_CHANGE_ENDS)}" for label, value in texts)]))
+    return "\n\n".join(changes)
 
 
 def _tool_calls(message):
@@ -583,7 +600,7 @@ class Engine:
                  verification=True, thinking="auto", thinking_budget=None, fork_effort=None, context_size=None,
                  vision=False, challenge=False, on_progress=None, fork_thinking_budget=None, mentor=False,
                  fetcher=None, wise_guy=False, sibling=None, fork_model=None, fork_vision=None, max_requests=80, watch=None,
-                 compact=True, fork_history=FORK_HISTORY, fork_context_size=None, learn=True):
+                 compact=True, fork_context_size=None, learn=True):
         self.server = server
         self.model = model
         # The model of critics, verifiers, reviewers, and the moderator, and whether it takes image input. A second
@@ -617,16 +634,16 @@ class Engine:
         if thinking not in THINKING_MODES:
             raise ValueError(f"Unknown thinking mode {thinking!r}")
         self.thinking = thinking
-        # Thinking tokens per request before the server ends the thinking block. -1 sets no limit.
+        # Thinking tokens per request before the server ends the thinking block. -1 sets no limit, and 0 turns
+        # thinking off. The number goes to the server as it is: without one, the server applies a budget of its own.
         if thinking_budget is None:
             thinking_budget = default_thinking_budget(max_tokens)
-        self.thinking_budget = thinking_budget if thinking_budget >= 0 else None
+        self.thinking_budget = thinking_budget
         # Thinking tokens per fork request: critics, verifiers, reviewers, and the moderator answer one narrow
-        # question. In one session, a verdict on a single claim thought about 9,000 tokens. -1 sets no limit.
+        # question. In one session, a verdict on a single claim thought about 9,000 tokens.
         if fork_thinking_budget is None:
-            fork_thinking_budget = FORK_THINKING_BUDGET if thinking_budget < 0 else min(FORK_THINKING_BUDGET,
-                                                                                         thinking_budget)
-        self.fork_thinking_budget = fork_thinking_budget if fork_thinking_budget >= 0 else None
+            fork_thinking_budget = _capped(thinking_budget, FORK_THINKING_BUDGET)
+        self.fork_thinking_budget = fork_thinking_budget
         # Reasoning effort for verifier and reviewer requests that think, such as "low". None keeps the
         # template's default.
         self.fork_effort = fork_effort
@@ -652,8 +669,7 @@ class Engine:
         # request.
         self.compaction = compact
         self.main_tokens = None
-        # The tokens of older conversation that a fork gets whole, None for all of it, and the fork model's context.
-        self.fork_history = fork_history
+        # The fork model's context.
         self.fork_context_size = fork_context_size or (context_size if self.fork_model == model else None)
         # The whole main conversation as text, for the model and its forks to search.
         self.diary_path = f".refl/diary/{tree.path.stem}.md"
@@ -744,39 +760,34 @@ class Engine:
             notes.append("The session logs under .refl/sessions/ are large raw JSON.")
         return "\n\n" + " ".join(notes) if notes else ""
 
-    def _messages(self, leaf, *, system_prompt=None):
-        entries = self.tree.view(leaf, note=self._diary_note())
-        messages = [message for message, _ in entries]
-        if system_prompt is not None:
-            # A fork: the images that the main branch viewed stay with the main branch.
-            main = [branch == "main" for _, branch in entries]
-            messages = self._condensed(_without_images(messages, main), main)
+    def _messages(self, leaf):
+        """The main branch's messages down to `leaf`."""
+        messages = [message for message, _ in self.tree.view(leaf, note=self._diary_note())]
         skills = self.workspace.skill_paths()
         # Build the main prompt for each request so resumed sessions, --linear, and --no-verify use the
         # current instructions.
-        system = system_prompt or (SYSTEM_PROMPT if self.verification else _NO_VERIFY_PROMPT)
+        system = SYSTEM_PROMPT if self.verification else _NO_VERIFY_PROMPT
         system += "\n\n" + _PROJECT_WRITE_RULE + "\n\n" + _DEPENDENCY_RULE
-        if system_prompt is None:
-            if self.learn:
-                system += "\n\n" + _REMEMBER_RULE
-            system += self._earlier_work_note()
+        if self.learn:
+            system += "\n\n" + _REMEMBER_RULE
+        system += self._earlier_work_note()
         guidance = self.workspace.project_guidance()
         if guidance:
             system += "\n\n" + guidance
-        learned = self.main_lessons if system_prompt is None else self._fork_lessons()
-        if learned:
-            system += "\n\n" + learned
+        if self.main_lessons:
+            system += "\n\n" + self.main_lessons
         if skills:
             system += "\n\nRead relevant project skills before investigating: " + json.dumps(skills, ensure_ascii=False)
         messages[0] = {**messages[0], "content": system}
         return messages
 
     def _brief_messages(self, leaf, start, system):
-        """Messages for a role that sees only its own branch from `start`, without the main conversation."""
-        system += "\n\n" + _DEPENDENCY_RULE
-        for part in (self.workspace.project_guidance(), self._fork_lessons()):
-            if part:
-                system += "\n\n" + part
+        """A reflector's messages: its role, and its own branch from `start`, which opens with the brief."""
+        skills = self.workspace.skill_paths()
+        notes = [_DEPENDENCY_RULE, self.workspace.project_guidance(), self._fork_lessons(),
+                 "Read relevant project skills before investigating: " + json.dumps(skills, ensure_ascii=False)
+                 if skills else ""]
+        system = "\n\n".join(part for part in (system, *notes) if part)
         return [{"role": "system", "content": system}, *self.tree.messages(leaf, start=start)]
 
     def _fork_lessons(self):
@@ -809,42 +820,6 @@ class Engine:
                 f"# Diary\n\nSession: {self.tree.path.stem}\n\n{text}\n", encoding="utf-8")
         except OSError as error:
             self.on_tool(f"Diary unavailable: {error}")
-
-    def _condensed(self, messages, main):
-        """A fork's messages, with one line per step for the older part of a long main conversation. The latest
-        steps before the fork stay as they are, and so do the fork's own messages after it.
-        """
-        if self.fork_history is None:
-            return messages
-        budget = self.fork_history * CHARS_PER_TOKEN
-        if self.fork_context_size:
-            budget = min(budget, self.fork_context_size * CHARS_PER_TOKEN // 3)
-        end = main.index(False) if False in main else len(messages)
-        if sum(characters(message) for message in messages[1:end]) <= budget:
-            return messages
-        start = tail_start(messages[:end], budget // 2)
-        if start is None or start <= 1:
-            return messages
-        older = messages[1:start]
-        first = older[0].get("content")
-        compacted = isinstance(first, str) and first.startswith(SUMMARY_HEADER)
-        if compacted:
-            # The summary of a compaction stays whole.
-            summary, older = first.replace(self._diary_note(), "").strip(), older[1:]
-        else:
-            summary = f"{SUMMARY_HEADER} (the older steps, to save context)"
-        lines = latest(step_lines([message for message in older if not _is_request(message)], _call_summary),
-                       budget // 4)
-        steps = "Earlier steps, one line each:\n" + "\n".join(lines) if lines else ""
-        self._write_diary()
-        asked = _requests(older, "After that the user asked:" if compacted else "The user asked, in order:")
-        text = "\n\n".join(part for part in (summary, asked, steps, self._diary_note()) if part)
-        kept = messages[start:]
-        if kept[0]["role"] == "user" and isinstance(kept[0].get("content"), str):
-            kept = [{**kept[0], "content": f"{text}\n\n{kept[0]['content']}"}, *kept[1:]]
-        else:
-            kept = [{"role": "user", "content": text}, *kept]
-        return [messages[0], *kept]
 
     async def compact(self):
         """/compact: sum up everything but the latest step."""
@@ -924,24 +899,53 @@ class Engine:
                      if message["role"] == "user" and isinstance(message.get("content"), str)
                      and not message["content"].startswith(_ENGINE_PROMPTS)), "")
 
-    def _brief(self, anchor, reason):
-        """Summarize the task, the reason for reflecting, and the latest main-branch actions."""
+    def _brief(self, anchor, reason="", *, question="", steps=None):
+        """What a reflector gets of the main conversation, as the first message of its branch. `question` is what it
+        should find out, and `steps` are the numbers of the latest actions it is shown, all of them for None.
+        """
         messages = self.tree.messages(anchor)
-        task = self._user_request(anchor)
-        functions, actions = {}, []
+        requests = [message["content"] for message in messages if _is_request(message)]
+        functions, actions, said, left_out = {}, [], [], False
         for message in messages:
             if message["role"] == "assistant":
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    said.append(_short(content, _SAID_CHARS))
                 for call in message.get("tool_calls") or []:
                     functions[call["id"]] = call["function"]
             elif message["role"] == "tool" and message.get("tool_call_id") in functions:
-                result = " ".join(str(tool_text(message.get("content", ""))).split())
-                actions.append(f"- {_action(functions[message['tool_call_id']])}\n  {result[:300]}")
-        parts = [f"Task: {task[:1500]}", f"Reflection reason: {reason}"]
-        if actions:
-            parts.append("Latest actions and results:\n" + "\n".join(actions[-6:]))
+                result = str(tool_text(message.get("content", "")))
+                if result.startswith(_DEFERRED):
+                    continue
+                ends = cut(result, *_RESULT_ENDS)
+                left_out = left_out or ends != result
+                lines = "\n".join(f"  {line}" for line in ends.splitlines() if line.strip())
+                actions.append(f"{_action(functions[message['tool_call_id']])}\n{lines}")
+        latest_actions = list(enumerate(actions[-_BRIEF_ACTIONS:], 1))
+        # Without a usable number, the latest action stands for the problem.
+        shown = latest_actions if steps is None else (
+            [(number, action) for number, action in latest_actions if number in steps] or latest_actions[-1:])
+        parts = [f"User's request: {cut(requests[-1], *_REQUEST_ENDS) if requests else ''}"]
+        if len(requests) > 1:
+            parts.append("Earlier requests of the user, oldest first:\n" + "\n".join(
+                f"- {_short(request, _SAID_CHARS)}" for request in requests[-_BRIEF_REQUESTS:-1]))
+        if reason:
+            parts.append(f"Why you are asked: {reason}")
+        if question:
+            parts.append(f"What to find out: {question}")
+        if said:
+            parts.append("What the main branch said last:\n" + "\n".join(f"- {line}" for line in said[-_BRIEF_SAID:]))
+        if shown:
+            parts.append("Latest actions and results:\n"
+                         + "\n".join(f"[{number}] {action}" for number, action in shown))
+        if files := _changed_files(messages[1:]):
+            parts.append("Files written or edited: " + ", ".join(files))
         entries = self.workspace.top_level_entries()
         if entries:
             parts.append("Workspace top level: " + ", ".join(entries))
+        if left_out or len(actions) > len(shown):
+            self._write_diary()
+            parts.append(f"Every step with its result is in {self.diary_path}, if you need more.")
         return "\n\n".join(parts)
 
     async def _complete(self, messages, tools, *, fork=False, response_format=None, temperature=0.0,
@@ -963,9 +967,9 @@ class Engine:
         thinking = self.thinking == "auto" or (self.thinking == "main" and not fork)
         budget = self.fork_thinking_budget if fork else self.thinking_budget
         if thinking_limit is not None:
-            budget = min(budget or thinking_limit, thinking_limit)
+            budget = _capped(budget, thinking_limit)
         if not fork and self.batch_name is None:
-            self._progress(phase="Next step, thinking" if thinking else "Next step")
+            self._progress(phase="Next step, thinking" if thinking and budget else "Next step")
         model, vision = (self.fork_model, self.fork_vision) if fork else (self.model, self.vision)
         if model not in self.split_text:
             self.split_text[model] = await self._template_moves_text(model)
@@ -981,7 +985,7 @@ class Engine:
             sent = attach_images(shorten(raw, shortened), vision)
             if self.split_text[model]:
                 sent = split_text_and_calls(sent)
-            limit = budget if reply == self.max_tokens else min(budget or reply, reply // 2)
+            limit = budget if reply == self.max_tokens else _capped(budget, reply // 2)
             if not fork:
                 self.reply_limit = reply
             try:
@@ -1194,20 +1198,23 @@ class Engine:
             }, parent_id=leaf, branch_type=branch_type)
         return leaf, evidence
 
-    async def _verify(self, anchor, claim, actor="Verifier", *, facts=None):
+    async def _verify(self, anchor, claim, actor="Verifier", *, facts=None, context=""):
         """Check a claim in a read-only fork and return its verdict, such as "[VERIFIED] reason".
 
         With `facts`, a list, the claim is that each fact holds, and the result is a list with a verdict per fact.
+        The verifier sees nothing of the conversation but the claim and `context`, what the claim is about, such as
+        the planned change.
         """
         if facts:
             claim = "These facts hold in the workspace:\n" + "\n".join(
                 f"{number}. {fact}" for number, fact in enumerate(facts, 1))
         self.on_tool(f"Verifying {claim}")
+        stated = f"{claim}\n\n{context}" if context else claim
         leaf = self.tree.append({
             "role": "user",
             "content": (
                 "Use read_file or grep_search to check this claim. Call the tool now so you can see its output.\n"
-                f"Claim to check: {claim}"
+                f"Claim to check: {stated}"
             ),
         }, parent_id=anchor, branch_type="verification")
         start = leaf
@@ -1215,7 +1222,7 @@ class Engine:
         try:
             for attempt in range(3):
                 message = await self._complete(
-                    self._messages(leaf, system_prompt=_VERIFY_PROMPT),
+                    [{"role": "system", "content": _VERIFY_PROMPT}, *self.tree.messages(leaf, start=start)],
                     [*_READ_ONLY_TOOLS, *(HISTORY_TOOLS if self.wise_guy else [])], fork=True, branch=start,
                     actor=actor,
                 )
@@ -1234,7 +1241,7 @@ class Engine:
                     continue
                 messages = [
                     {"role": "system", "content": _FACTS_EVIDENCE_PROMPT if facts else _EVIDENCE_PROMPT},
-                    {"role": "user", "content": f"Claim: {claim}\n\nCurrent evidence:\n" + "\n\n".join(evidence)},
+                    {"role": "user", "content": f"Claim: {stated}\n\nCurrent evidence:\n" + "\n\n".join(evidence)},
                 ]
                 message = await self._complete(
                     messages, [], fork=True, branch=start, actor=actor,
@@ -1263,14 +1270,11 @@ class Engine:
         self.tree.finish_fork(leaf, anchor, "pruned")
         return [f"[UNVERIFIED] {reason}"] * len(facts) if facts else f"[UNVERIFIED] {reason}"
 
-    async def _review(self, anchor, stall, role, brief, history):
+    async def _review(self, anchor, role, brief, history):
         """Run one reviewer in a read-only fork and return its structured answer, or None without an idea."""
         self.on_tool(f"Reviewing as {role.name}: {role.focus}")
         self._actor(role.name, "looking at the stall", "work")
-        request = (f"User's request: {self._user_request(anchor)[:1500]}\nReflection role: {role.name}\n"
-                   f"Review reason: {stall}\n\n{role.focus}")
-        if role.brief:
-            request = f"{brief}\n\n{request}"
+        request = brief
         skill = None
         if role.name == BOOKWORM:
             documents = self.workspace.document_paths()
@@ -1301,10 +1305,9 @@ class Engine:
             leaf, _ = await self._observe(leaf, [call], branch_type="reflection")
 
         def context(leaf, prompt):
-            system = f"{prompt}\n\nYour role: {role.name}. {role.focus}"
-            return self._brief_messages(leaf, start, system) if role.brief else self._messages(leaf, system_prompt=system)
+            return self._brief_messages(leaf, start, f"{prompt}\n\nYour role: {role.name}. {role.focus}")
 
-        reason = "The reviewer returned no proposal."
+        reason = "The reviewer returned no hint."
         try:
             if role.tools:
                 # One request to gather evidence. Requiring a call keeps a small model from proposing a check
@@ -1329,8 +1332,8 @@ class Engine:
                     "content": "Give your answer now using the evidence already in the conversation.",
                 }, parent_id=leaf, branch_type="reflection")
             message = await self._complete(
-                context(leaf, _PROPOSAL_PROMPT), [], fork=True,
-                response_format=_proposal_schema(role.fields), temperature=role.temperature, branch=start,
+                context(leaf, _HINT_PROMPT), [], fork=True,
+                response_format=_hint_schema(), temperature=role.temperature, branch=start,
                 actor=role.name,
             )
             if _tool_calls(message):
@@ -1338,12 +1341,12 @@ class Engine:
             leaf = self.tree.append(message, parent_id=leaf, branch_type="reflection")
             try:
                 answer = json.loads(message.get("content") or "")
-                proposal = " ".join(str(answer["proposal"]).split())
+                hint = " ".join(str(answer["hint"]).split())
             except (AttributeError, KeyError, TypeError, ValueError):
-                answer, proposal = None, ""
-            if proposal.strip(" ."):
+                answer, hint = None, ""
+            if hint.strip(" ."):
                 self.tree.finish_fork(leaf, anchor, "merged")
-                self._actor(role.name, f"idea: {_short(proposal)}", "work")
+                self._actor(role.name, f"idea: {_short(hint)}", "work")
                 return answer
         except (ServerError, TurnLimitError) as error:
             reason = str(error)
@@ -1354,9 +1357,9 @@ class Engine:
         self._result("idea", role.name, "no result", reason)
         return None
 
-    async def _proven_idea(self, anchor, stall, role, brief, history):
-        """Return a reviewer's idea for the main branch if a verifier confirms the facts it rests on."""
-        answer = await self._review(anchor, stall, role, brief, history)
+    async def _proven_idea(self, anchor, role, brief, history):
+        """Return a reviewer's hint for the main branch if a verifier confirms the facts it rests on."""
+        answer = await self._review(anchor, role, brief, history)
         self._tick("reviewers")
         if answer is None:
             return None
@@ -1364,7 +1367,7 @@ class Engine:
         if not facts:
             self.on_tool(f"Reflection {role.name}: dropped, the idea names no facts.")
             self._actor(role.name, "dropped, no facts named", "quiet")
-            self._result("idea", role.name, "dropped", f"No facts named: {answer.get('proposal', '')}")
+            self._result("idea", role.name, "dropped", f"No facts named: {answer.get('hint', '')}")
             return None
         self._actor(role.name, "verifier checks its facts", "work")
         self._tick("verifiers", done=0, total=1)
@@ -1378,11 +1381,11 @@ class Engine:
             what = "its fact is not" if len(facts) == 1 else f"none of its {len(facts)} facts is"
             self.on_tool(f"Reflection {role.name}: dropped, {what} confirmed. {verdicts[0].partition('] ')[2]}")
             self._actor(role.name, f"dropped, facts {why}", "bad" if refuted else "quiet")
-            self._result("idea", role.name, "dropped", f"Facts {why}: {answer.get('proposal', '')}")
+            self._result("idea", role.name, "dropped", f"Facts {why}: {answer.get('hint', '')}")
             return None
-        self._actor(role.name, f"proven: {_short(answer.get('proposal', ''))}", "good")
-        self._result("idea", role.name, "proven", answer.get("proposal", ""))
-        idea = _format_proposal({**answer, "facts": confirmed})[:800]
+        self._actor(role.name, f"proven: {_short(answer.get('hint', ''))}", "good")
+        self._result("idea", role.name, "proven", answer.get("hint", ""))
+        idea = _format_hint({**answer, "facts": confirmed})
         if len(confirmed) < len(facts):
             idea += f" ({len(confirmed)} of {len(facts)} facts confirmed.)"
         if refuted:
@@ -1395,28 +1398,40 @@ class Engine:
         history = await asyncio.to_thread(self.workspace.recent_commits)
         records = history or self.workspace.skill_paths() or self.workspace.document_paths(limit=1)
         unavailable = set() if records else {BOOKWORM}
-        level, roles = self.stalls.plan(MANUAL if manual else self.stalls.kind, unavailable=unavailable,
-                                        manual=manual)
         mentors = [role for role, on in ((_MENTOR_ROLE, self.mentor), (_WISE_GUY_ROLE, self.wise_guy)) if on]
-        roles = [*roles, *mentors]
-        names = ", ".join(role.name for role in roles)
-        self._strategy_event(
-            f"## Reflection\n\n{heading}\n\n    {' '.join(reason.split())}\n\nTemperature {level}: {names}")
-        self.on_tool(f"Strategy\nReflecting: {reason}\nTemperature {level}: {names}\nTracking: {self.strategy_path}")
-        brief = self._brief(anchor, reason)
         start = time.monotonic()
-        self._progress(phase="Reflection", reviewers=(0, len(roles)), **({} if manual else {"moderator": "waiting"}))
-        for role in roles:
-            self._actor(role.name, "waiting for a slot", "wait")
-        if not manual:
-            self._actor("Moderator", "waiting for proven ideas", "wait")
+        self._progress(phase="Reflection", **({} if manual else {"moderator": "waiting"}))
         # The reviewers, the verifiers of their facts, and the moderator have a budget of their own, as for the
         # plan challenge.
         self.batch_left = REFLECTION_REQUESTS + MENTOR_REQUESTS * len(mentors)
         self.batch_name = "reflection"
         try:
-            ideas = await asyncio.gather(*(self._proven_idea(anchor, reason, role, brief, history)
-                                           for role in roles))
+            available = [role for role in ROLES if role.name not in unavailable]
+            picks = await self._pick(anchor, available, _MOST_REVIEWERS, self._brief(anchor, reason),
+                                     tried=self.stalls.used)
+            if picks:
+                self.stalls.picked(role.name for role, *_ in picks)
+                chosen_by = "Picked for this problem"
+            else:
+                level, roles = self.stalls.plan(MANUAL if manual else self.stalls.kind, unavailable=unavailable,
+                                                manual=manual)
+                picks = [(role, "", None) for role in roles]
+                chosen_by = f"Temperature {level}"
+            # A mentor that the user asked for joins every batch.
+            picks += [(role, "", None) for role in mentors]
+            roles = [role for role, *_ in picks]
+            names = ", ".join(role.name for role in roles)
+            self._strategy_event(
+                f"## Reflection\n\n{heading}\n\n    {' '.join(reason.split())}\n\n{chosen_by}: {names}")
+            self.on_tool(f"Strategy\nReflecting: {reason}\n{chosen_by}: {names}\nTracking: {self.strategy_path}")
+            self._progress(reviewers=(0, len(roles)))
+            for role in roles:
+                self._actor(role.name, "waiting for a slot", "wait")
+            if not manual:
+                self._actor("Moderator", "waiting for proven ideas", "wait")
+            ideas = await asyncio.gather(*(
+                self._proven_idea(anchor, role, self._brief(anchor, reason, question=question, steps=steps), history)
+                for role, question, steps in picks))
             found = [(role, idea) for role, idea in zip(roles, ideas) if idea]
             # Grounded roles come first, since their ideas start from the stall's own evidence.
             found.sort(key=lambda item: item[0].group != "grounded")
@@ -1428,28 +1443,28 @@ class Engine:
                                               choice_schema([role.name for role, _ in found]))
         finally:
             self.batch_left = self.batch_name = None
-        summary = ("Proven ideas\n" + "\n".join(f"- {role.name}: {idea}" for role, idea in found) if found
-                   else "No reviewer idea rested on facts that a verifier could confirm.")
-        self.on_tool(f"Strategy\nReflection proposals\n{summary}")
-        self._strategy_event("### Proposals\n\n" + summary)
+        summary = ("Proven hints\n" + "\n".join(f"- {role.name}: {idea}" for role, idea in found) if found
+                   else "No reviewer hint rested on facts that a verifier could confirm.")
+        self.on_tool(f"Strategy\nReflection hints\n{summary}")
+        self._strategy_event("### Hints\n\n" + summary)
         self.track_strategy = True
         chosen = choice.get("role") if isinstance(choice, dict) else None
         ideas = dict((role.name, idea) for role, idea in found)
         if chosen in ideas:
             why = " ".join(str(choice.get("reason", "")).split())
             step = " ".join(str(choice.get("first_step", "")).split())
-            plan = f"The moderator chose the {chosen} idea. Reason: {why} First step: {step}"
+            plan = f"The moderator suggests the {chosen} hint. Reason: {why} First thing to try: {step}"
             self.on_tool(f"Moderator\n{plan}")
             self._strategy_event(f"### Plan\n\n{plan}")
             outcome = f"the moderator chose {chosen}: {step}"
             self._result("choice", chosen, "chosen", step)
-            content = (f"Reflection results\n{heading}: {reason}\n\nChosen idea\n- {chosen}: {ideas[chosen]}\n\n"
-                       f"{plan}\n\n{_AFTER_REFLECTION}\n\n{_CARRY_OUT}")
+            content = (f"Reflection results\n{heading}: {reason}\n\nSuggested hint\n- {chosen}: {ideas[chosen]}\n\n"
+                       f"{plan}\n\n{_AFTER_REFLECTION}")
         elif chosen == "none":
             outcome = "the moderator found that none serves your request"
-            self._result("choice", "Moderator", "none chosen", "No proven idea serves the request.")
-            self.on_tool("Moderator\nNo proven idea serves the user's request.")
-            content = (f"Reflection results\n{heading}: {reason}\n\nThe moderator found that no proven idea serves "
+            self._result("choice", "Moderator", "none chosen", "No proven hint serves the request.")
+            self.on_tool("Moderator\nNo proven hint serves the user's request.")
+            content = (f"Reflection results\n{heading}: {reason}\n\nThe moderator found that no proven hint serves "
                        f"the user's request. Do not go back to the edits or commands you repeated before this "
                        f"reflection.")
         else:
@@ -1521,7 +1536,7 @@ class Engine:
         return "\n" * (SMALL_EDIT_LINES + 1)
 
     async def _challenge(self, calls):
-        """Have critics argue why the plan fails, prove their objections, and make the main branch answer them.
+        """Have critics argue why the plan fails, prove their objections, and hand what holds up to the main branch.
 
         The requests come from a budget of their own, so the task keeps all of its --max-turns.
         """
@@ -1529,12 +1544,9 @@ class Engine:
         self.batch_left, self.batch_name = CHALLENGE_REQUESTS, "plan challenge"
         self.challenge_outcome = "stopped early"
         start = time.monotonic()
-        self._progress(phase="Plan check", critics=(0, len(self._critics()) + 1), moderator="waiting")
-        for critic in (*self._critics(), SIMPLIFIER):
-            self._actor(critic.name, "waiting for a slot", "wait")
-        self._actor("Moderator", "waiting for proven findings", "wait")
+        self._progress(phase="Plan check", moderator="waiting")
         try:
-            return await self._run_challenge(calls)
+            await self._run_challenge(calls)
         finally:
             self.batch_left = self.batch_name = None
             self.on_tool(f"Plan check: {self.challenge_outcome} ({_elapsed(start)})")
@@ -1545,10 +1557,21 @@ class Engine:
                             if call["function"]["name"] in EDIT_TOOLS)
         self.on_tool(f"Challenge\nLooking for reasons the plan fails, and for a simpler one, before its first "
                      f"change: {pending}")
+        change = _planned_change(calls)
+        available = [*self._critics(), SIMPLIFIER]
+        picks = await self._pick(anchor, available, _MOST_CRITICS,
+                                 f"{self._brief(anchor)}\n\nPlanned first change:\n{change}")
+        picks = picks or [(role, "", None) for role in available]
+        self._progress(critics=(0, len(picks)))
+        briefs = {role.name: self._brief(anchor, question=question, steps=steps) for role, question, steps in picks}
+        for role, *_ in picks:
+            self._actor(role.name, "waiting for a slot", "wait")
+        self._actor("Moderator", "waiting for proven findings", "wait")
         # Each finding goes to a verifier as soon as it is ready. The simplifier runs alongside the critics.
-        critics = self._critics()
-        *results, simpler = await asyncio.gather(*(self._object(anchor, critic, pending) for critic in critics),
-                                                 self._simplify(anchor, pending))
+        critics = [role for role, *_ in picks if role != SIMPLIFIER]
+        *results, simpler = await asyncio.gather(
+            *(self._object(anchor, critic, briefs[critic.name], change) for critic in critics),
+            self._simplify(anchor, briefs[SIMPLIFIER.name], change) if SIMPLIFIER.name in briefs else asyncio.sleep(0))
         # A proven finding is (critic, the point it makes, its line with its confirmed facts).
         proven = []
         for critic, result in zip(critics, results):
@@ -1572,8 +1595,8 @@ class Engine:
             self.on_tool("Challenge\nNo objection or simpler strategy held up.")
             self.tree.append({"role": "user", "content": (
                 f"Plan challenge\nNo objection to the plan held up in the workspace, and no simpler strategy was "
-                f"proven. {_AFTER_CHALLENGE}")})
-            return None
+                f"proven. {_REISSUE}")})
+            return
 
         # The moderator rules on each finding from its confirmed facts and the user's request alone.
         request = self._user_request(anchor)
@@ -1586,86 +1609,54 @@ class Engine:
         ruled = [(ruling, f"- {line}" + (f" Moderator: {reason}" if reason else ""))
                  for (*_, line), (ruling, reason) in zip(findings, rulings)]
         self.on_tool("Moderator\n" + "\n".join(f"{ruling}: {line[2:]}" for ruling, line in ruled))
+        words = {"follow": "passed on", "dismiss": "dismissed", "ask_user": "may conflict with your request"}
         for (critic, *_), (ruling, reason) in zip(findings, rulings):
-            words = {"follow": "to follow", "dismiss": "dismissed", "ask_user": "your decision"}
             self._result("ruling", critic.name, words.get(ruling, ruling), reason)
-        tally = [f"{sum(ruling == kind for ruling, _ in ruled)} {kind}" for kind in ("follow", "dismiss", "ask_user")]
-        self._actor("Moderator", " · ".join(count for count in tally if not count.startswith("0 ")), "good")
-        ask = [line for ruling, line in ruled if ruling == "ask_user"]
-        follow = [line for ruling, line in ruled if ruling == "follow"]
-        counted = f"{len(findings)} proven, {len(follow)} to follow, {len(findings) - len(follow) - len(ask)} dismissed"
-        if ask:
-            self.challenge_outcome = f"{len(findings)} proven; the moderator leaves the decision to you"
-            return await self._ask_user("\n".join(ask))
-        self.challenge_outcome = counted
-        if not follow:
+        hints = [line for ruling, line in ruled if ruling == "follow"]
+        conflicts = [line for ruling, line in ruled if ruling == "ask_user"]
+        dismissed = len(findings) - len(hints) - len(conflicts)
+        self.challenge_outcome = f"{len(findings)} proven, {len(hints) + len(conflicts)} passed on, {dismissed} dismissed"
+        tally = ((len(hints), "passed on"), (len(conflicts), "conflicting"), (dismissed, "dismissed"))
+        self._actor("Moderator", " · ".join(f"{count} {word}" for count, word in tally if count), "good")
+        if not (hints or conflicts):
             self.on_tool("Moderator\nNo proven finding calls for a change of plan.")
             self.tree.append({"role": "user", "content": (
                 f"Plan challenge\nThe moderator ruled that no proven finding calls for a change of your plan. "
-                f"{_AFTER_CHALLENGE}")})
-            return None
-        followed = "\n".join(follow)
-        self.tree.append({"role": "user", "content": (
-            f"Plan challenge\nBefore your first change ({pending}), critics looked for reasons that your plan fails "
-            f"and for a simpler strategy at the level of the goal. A verifier confirmed their facts, and the "
-            f"moderator ruled on them against the user's request.\n\nFollow these findings\n{followed}\n\n"
-            f"{_FOLLOW_REQUEST}")})
-        await self._answer_objections()
+                f"{_REISSUE}")})
+            return
+        parts = [f"Plan challenge\nBefore your first change ({pending}), critics looked for reasons that your plan "
+                 f"fails and for a simpler strategy. These are hints, not instructions: a verifier confirmed their "
+                 f"facts, not what they conclude."]
+        if hints:
+            parts.append("Hints\n" + "\n".join(hints))
+        if conflicts:
+            parts.append(f"{_CONFLICT_NOTE}:\n" + "\n".join(conflicts))
+        parts.append(_AFTER_CHALLENGE)
+        self.tree.append({"role": "user", "content": "\n\n".join(parts)})
 
-        # The moderator checks the revised plan against its rulings, and the main branch gets one more try.
-        for attempt in range(2):
-            revised = self.tree.nodes[self.tree.head].message.get("content") or ""
-            check = await self._moderate(
-                self.tree.head, CHECK_PROMPT,
-                f"{case(request, pending, [line[2:] for line in follow])}\n\nThe main branch's revised plan\n{revised}",
-                CHECK_SCHEMA)
-            status = check.get("status") if isinstance(check, dict) else None
-            reason = " ".join(str(check.get("reason", "")).split()) if isinstance(check, dict) else ""
-            if status != "not_complied":
-                self.on_tool(f"Moderator\nThe revised plan follows the rulings. {reason}".rstrip())
-                self.challenge_outcome = f"{counted}; the revised plan follows them"
-                self._actor("Moderator", "the revised plan follows the rulings", "good")
-                break
-            self.on_tool(f"Moderator\nThe revised plan does not follow the rulings yet. {reason}".rstrip())
-            if attempt:
-                self.challenge_outcome = f"{counted}; the plan missed them twice, so you decide"
-                return await self._ask_user(f"{followed}\nThe moderator: the revised plan still does not follow "
-                                            f"these. {reason}")
-            self.tree.append({"role": "user", "content": (
-                f"Not followed yet\n{_NOT_FOLLOWED_REQUEST.format(reason=reason or 'no reason given.')}")})
-            await self._answer_objections()
-        self.tree.append({"role": "user", "content": _AFTER_CHALLENGE})
-        return None
+    async def _pick(self, anchor, roles, most, situation, *, tried=()):
+        """Have the moderator pick the reflectors for a problem from `roles`, from `situation`, which describes it.
 
-    async def _ask_user(self, standing):
-        """Return a question for the user about the findings that only the user can settle, instead of the change."""
-        self.on_tool(f"Moderator\nOnly you can settle this, so Reflect asks you to specify the request.\n{standing}")
-        self.tree.append({"role": "user", "content": (
-            f"For the user\nThe moderator ruled that only the user can settle these confirmed findings.\n\n"
-            f"{standing}\n\n{_ASK_USER_REQUEST}")})
-        self._progress(main="writing a question for you")
-        self._actor("Main branch", "writing a question for you", "work")
-        try:
-            message = await self._complete(self._messages(self.tree.head), [])
-            question = message.get("content")
-            if _tool_calls(message) or not isinstance(question, str) or not question.strip():
-                raise ServerError("Expected a question for the user.")
-            question = question.strip()
-        except (ServerError, TurnLimitError):
-            question = (f"I have not made the change yet, because these confirmed findings need your decision:\n"
-                        f"{standing}\n\nHow do you want the request specified?")
-        self.tree.append({"role": "assistant", "content": question})
-        return question
+        Returns (role, what to find out, numbers of the actions to show) for each, or [] without a usable answer.
+        """
+        by_name = {role.name: role for role in roles}
+        content = f"{situation}\n\nRoles\n" + "\n".join(f"- {name}: {WHEN.get(name, '')}" for name in by_name)
+        if used := [name for name in by_name if name in tried]:
+            content += "\n\nAlready tried in this task: " + ", ".join(used)
+        answer = await self._moderate(anchor, SELECT_PROMPT.format(most=most), content,
+                                      select_schema(by_name, most), prompt="")
+        return [(by_name[name], question, steps)
+                for name, question, steps in selection_of(answer, list(by_name), most)]
 
-    async def _moderate(self, anchor, task, content, schema):
+    async def _moderate(self, anchor, task, content, schema, *, prompt=MODERATOR_PROMPT):
         """Ask the moderator one question in a fork that sees only `content`, and return its parsed answer."""
         start = leaf = self.tree.append({"role": "user", "content": content}, parent_id=anchor,
                                         branch_type="moderator")
-        system = "\n\n".join(part for part in (MODERATOR_PROMPT, task, self._fork_lessons()) if part)
+        system = "\n\n".join(part for part in (prompt, task, self._fork_lessons()) if part)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-        doing = {RULING_PROMPT: "ruling", CHECK_PROMPT: "checking the revised plan", CHOICE_PROMPT: "choosing"}
-        self._progress(moderator=doing.get(task, "deciding"))
-        self._actor("Moderator", doing.get(task, "deciding"), "work")
+        doing = {RULING_PROMPT: "ruling", CHOICE_PROMPT: "choosing"}.get(task, "picking reflectors")
+        self._progress(moderator=doing)
+        self._actor("Moderator", doing, "work")
         try:
             message = await self._complete(messages, [], fork=True, response_format=schema, branch=start,
                                            actor="Moderator")
@@ -1682,43 +1673,24 @@ class Engine:
         self._actor("Moderator", "decided", "good")
         return answer
 
-    async def _answer_objections(self):
-        """Have the main branch answer the findings in the last message, without tools."""
-        self._progress(main="revising its plan")
-        self._actor("Main branch", "revising its plan", "work")
-        try:
-            message = await self._complete(self._messages(self.tree.head), [])
-            answer = message.get("content")
-            if _tool_calls(message) or not isinstance(answer, str) or not answer.strip():
-                raise ServerError("Expected a text answer to the objections.")
-        except (ServerError, TurnLimitError) as error:
-            self.on_tool(f"Challenge\nNo answer to the objections: {error}")
-            answer = "I will take the objections into account."
-        else:
-            answer = answer.strip()
-            self.on_tool(f"Challenge\nAnswer\n{answer}")
-        self._progress(main=None)
-        self._actor("Main branch", "plan revised", "good")
-        self.tree.append({"role": "assistant", "content": answer})
-
-    async def _object(self, anchor, critic, pending):
+    async def _object(self, anchor, critic, brief, change):
         """Return a critic's answer and the verifier's verdict on its objection, or None without one."""
-        answer = await self._critique(anchor, critic, pending)
+        answer = await self._critique(anchor, critic, brief, change)
         self._tick("critics")
         if answer is None:
             return None
         self._tick("verifiers", done=0, total=1)
-        verdict = await self._verify(anchor, f"The planned change ({pending}) fails: {objection_of(answer)}",
-                                     actor=critic.name)
+        verdict = await self._verify(anchor, f"The planned change fails: {objection_of(answer)}", actor=critic.name,
+                                     context=f"The planned change, not made yet:\n{change}")
         self._tick("verifiers")
         label = verdict[1:].partition("]")[0]
         self._actor(critic.name, {"VERIFIED": "objection proven", "FALSE ASSUMPTION": "objection refuted"}.get(
             label, "objection not proven"), {"VERIFIED": "good", "FALSE ASSUMPTION": "bad"}.get(label, "quiet"))
         return answer, verdict
 
-    async def _simplify(self, anchor, pending):
+    async def _simplify(self, anchor, brief, change):
         """Return the simplifier's finding if a verifier proves that its strategy keeps the requirements."""
-        answer = await self._critique(anchor, SIMPLIFIER, pending, prompt=SIMPLIFY_PROMPT,
+        answer = await self._critique(anchor, SIMPLIFIER, brief, change, prompt=SIMPLIFY_PROMPT,
                                       answer_prompt=SIMPLIFY_ANSWER_PROMPT, schema=simplify_schema(),
                                       found=simplification_of, nothing="The current plan is already about as simple.")
         self._tick("critics")
@@ -1726,7 +1698,8 @@ class Engine:
             return None
         strategy = simplification_of(answer)
         self._tick("verifiers", done=0, total=1)
-        verdict = await self._verify(anchor, simplification_claim(answer), actor=SIMPLIFIER.name)
+        verdict = await self._verify(anchor, simplification_claim(answer), actor=SIMPLIFIER.name,
+                                     context=f"User's request: {self._user_request(anchor)}")
         self._tick("verifiers")
         label, _, detail = verdict.partition("] ")
         if label != "[VERIFIED":
@@ -1751,21 +1724,21 @@ class Engine:
             return list(CRITICS)
         return [critic for critic in CRITICS if critic.name != BOOKWORM]
 
-    async def _critique(self, anchor, critic, pending, *, prompt=CHALLENGE_PROMPT, answer_prompt=ANSWER_PROMPT,
+    async def _critique(self, anchor, critic, brief, change, *, prompt=CHALLENGE_PROMPT, answer_prompt=ANSWER_PROMPT,
                         schema=None, found=objection_of, nothing="The critic returned no objection."):
         """Run one critic in a read-only fork and return its structured answer, or None if `found` sees nothing."""
         self.on_tool(f"Challenging as {critic.name}")
         self._actor(critic.name, "looking at the plan", "work")
         start = leaf = self.tree.append({
             "role": "user",
-            "content": (f"User's request: {self._user_request(anchor)[:1500]}\nCritic role: {critic.name}\n"
-                        f"Planned first change: {pending}\n\n{critic.focus}" + self._documents_note(critic)),
+            "content": f"{brief}\n\nPlanned first change, held back until you answer:\n{change}"
+                       + self._documents_note(critic),
         }, parent_id=anchor, branch_type="challenge")
         role = f"Your role: {critic.name}. {critic.focus}"
         reason = nothing
         try:
             # One request to gather evidence, then the answer without tools, as for a reflection reviewer.
-            message = await self._complete(self._messages(leaf, system_prompt=f"{prompt}\n\n{role}"),
+            message = await self._complete(self._brief_messages(leaf, start, f"{prompt}\n\n{role}"),
                                            _READ_ONLY_TOOLS, fork=True, temperature=critic.temperature,
                                            tool_choice="required", branch=start, actor=critic.name)
             calls = _tool_calls(message)
@@ -1779,7 +1752,7 @@ class Engine:
                 "content": "Give your answer now using the evidence already in the conversation.",
             }, parent_id=leaf, branch_type="challenge")
             message = await self._complete(
-                self._messages(leaf, system_prompt=f"{prompt} {answer_prompt}\n\n{role}"), [], fork=True,
+                self._brief_messages(leaf, start, f"{prompt} {answer_prompt}\n\n{role}"), [], fork=True,
                 response_format=schema or answer_schema(), temperature=critic.temperature, branch=start,
                 actor=critic.name,
             )
@@ -1972,11 +1945,8 @@ class Engine:
             await self._observe(leaf, calls, defer=defer, stalls=self.stalls if self.forks else None)
             if challenge:
                 self.tree.save()
-                question = await self._challenge(calls)
+                await self._challenge(calls)
                 self.tree.save()
-                if question:
-                    # The deferred change stays unmade until the user has specified the request.
-                    return question
                 continue
             if claims:
                 anchor = self.tree.head

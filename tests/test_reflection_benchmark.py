@@ -27,6 +27,19 @@ class ReflectionBenchmarkTest(unittest.TestCase):
                 self.assertIsNone(engine.total_requests_left)
                 self.assertEqual(server.requests[-1]["model"], "model")
 
+    def test_a_set_temperature_or_named_roles_replace_the_moderators_pick(self):
+        for options, picks in (({}, 1), ({"heat": 2}, 0), ({"roles": ["Prerequisites"]}, 0)):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                task = reflection_ab.TASKS["shadowed-module"]
+                reflection_ab.materialize(task, root)
+                engine, server, events = make_engine(root, [text("Still open.")], verification=False,
+                                                     route=reflection_route())
+                asyncio.run(reflection_ab.respond_after_stall(engine, task, 20, **options))
+                self.assertEqual(len(server.picks), picks)
+                if "roles" in options:
+                    self.assertIn("Temperature 0: Prerequisites", next(e for e in events if "Reflecting" in e))
+
     def test_run_arm_passes_the_shared_budget_and_model_without_post_run_inference(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

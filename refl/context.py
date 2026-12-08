@@ -23,8 +23,6 @@ _TAIL = 300
 COMPACT_SHARE = 0.8
 # The share of that room that the latest steps may keep as they are when the main branch is compacted.
 KEPT_SHARE = 0.15
-# The older conversation that a fork still gets whole, in tokens. Beyond that it gets one line per older step.
-FORK_HISTORY = 16_000
 # About how many characters make a token. A session used about 3.1.
 CHARS_PER_TOKEN = 3
 # The header of the message that stands for the older steps of a compacted conversation.
@@ -48,8 +46,11 @@ def without_old_thinking(messages, kept=KEPT_THINKING):
     return list(reversed(result))
 
 
-def _cut(text, head=_HEAD, tail=_TAIL):
+def cut(text, head=_HEAD, tail=_TAIL):
+    """A long text as its start and its end, where a command's errors and totals are."""
     left = len(text) - head - tail
+    if left <= 0:
+        return text
     return f"{text[:head]}\n[{left:,} characters left out to save context]\n{text[-tail:]}"
 
 
@@ -73,7 +74,7 @@ def _short_result(content):
     try:
         result = json.loads(content)
     except (TypeError, ValueError):
-        return _cut(content) if isinstance(content, str) and len(content) > _LONG_OUTPUT else content
+        return cut(content) if isinstance(content, str) and len(content) > _LONG_OUTPUT else content
     if not isinstance(result, dict):
         return content
     changed = False
@@ -84,7 +85,7 @@ def _short_result(content):
         changed = True
     output = result.get("output")
     if isinstance(output, str) and len(output) > _LONG_OUTPUT:
-        result["output"] = _cut(output)
+        result["output"] = cut(output)
         changed = True
     return json.dumps(result, ensure_ascii=False) if changed else content
 
@@ -213,7 +214,7 @@ def diary(messages, describe, plain):
         if kind == "step":
             output = str(plain(result))
             if len(output) > 4 * _LONG_OUTPUT:
-                output = _cut(output, 3 * _LONG_OUTPUT, _LONG_OUTPUT)
+                output = cut(output, 3 * _LONG_OUTPUT, _LONG_OUTPUT)
             parts.append(f"### {text}\n\n{output}")
         elif kind == "said":
             parts.append(f"**Reflect:** {text}")

@@ -12,8 +12,8 @@ def names(roles):
 class RoleTest(unittest.TestCase):
     def test_every_reflector_is_told_to_be_honest_and_to_argue_from_proven_facts(self):
         from refl import challenge, engine, moderator
-        from refl.reflection import FACTS_RULE, HONESTY_RULE, REFLECTION_PROMPT, ROLES
-        for prompt in (REFLECTION_PROMPT, engine._PROPOSAL_PROMPT, challenge.CHALLENGE_PROMPT,
+        from refl.reflection import FACTS_RULE, HONESTY_RULE, REFLECTION_PROMPT, ROLES, WHEN
+        for prompt in (REFLECTION_PROMPT, engine._HINT_PROMPT, challenge.CHALLENGE_PROMPT,
                        challenge.SIMPLIFY_PROMPT, moderator.MODERATOR_PROMPT):
             self.assertIn(HONESTY_RULE, prompt)
         # The moderator decides from the reflectors' confirmed facts and the user's request, nothing of its own.
@@ -22,10 +22,14 @@ class RoleTest(unittest.TestCase):
         self.assertIn("Bring in no facts, ideas, or preferences of your own", moderator.MODERATOR_PROMPT)
         self.assertEqual([critic.name for critic in challenge.CRITICS],
                          ["Requirements", "Environment", "Edge cases", "Security", "Bookworm", "Quality"])
-        for prompt in (REFLECTION_PROMPT, engine._PROPOSAL_PROMPT):
+        for prompt in (REFLECTION_PROMPT, engine._HINT_PROMPT):
             self.assertIn(FACTS_RULE, prompt)
         # Every reviewer can gather facts, and every answer names them for the verifier.
-        self.assertTrue(all(role.tools and "facts" in role.fields for role in ROLES))
+        self.assertTrue(all(role.tools for role in ROLES))
+        self.assertIn("facts", engine._HINT_FIELDS)
+        # The moderator has a line on when to pick each reviewer and critic.
+        self.assertEqual({role.name for role in (*ROLES, *challenge.CRITICS, challenge.SIMPLIFIER)} - set(WHEN),
+                         set())
         self.assertNotIn("without evidence", " ".join(role.focus for role in ROLES))
 
     def test_first_reflection_is_grounded(self):

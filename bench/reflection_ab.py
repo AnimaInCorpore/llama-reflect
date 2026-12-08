@@ -17,8 +17,8 @@ stall on the main branch with real tool results, such as three identical test fa
 The reflect arm then starts a reflection batch, and the linear arm continues without one. Both arms
 then get the same request budget, which also pays for the reviewers in the reflect arm.
 
---heat sets the reflection temperature for the seeded stall, which selects lateral roles such as
-Analogy. After each reflection the model groups proposals that recommend the same next action, and
+As in refl, the moderator picks the reviewers. --heat instead takes the fixed order of a reflection
+temperature for the seeded stall, which selects lateral roles such as Analogy. After each reflection the model groups proposals that recommend the same next action, and
 the summary shows the number of distinct ideas.
 
 The script replays Reflect's stall detector over each main branch to show where the linear arm would
@@ -59,9 +59,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from refl.client import LlamaClient, ServerError  # noqa: E402
 from refl.transport import HttpClient  # noqa: E402
 from refl.engine import (  # noqa: E402
-    _EVIDENCE_PROMPT, _FACTS_EVIDENCE_PROMPT, _PROPOSAL_PROMPT, _VERIFY_PROMPT, SYSTEM_PROMPT, THINKING_MODES, Engine, TurnLimitError,
+    _EVIDENCE_PROMPT, _FACTS_EVIDENCE_PROMPT, _HINT_PROMPT, _VERIFY_PROMPT, SYSTEM_PROMPT, THINKING_MODES, Engine, TurnLimitError,
 )
-from refl.moderator import MODERATOR_PROMPT  # noqa: E402
+from refl.moderator import MODERATOR_PROMPT, SELECT_PROMPT  # noqa: E402
 from refl.reflection import REFLECTION_PROMPT, ROLES, StallDetector  # noqa: E402
 from refl.tools import WorkspaceTools  # noqa: E402
 from refl.tree import ConversationTree  # noqa: E402
@@ -1258,7 +1258,8 @@ def materialize(task, workspace):
 def _branch(system):
     for prompt, branch in ((_VERIFY_PROMPT, "verification"), (_EVIDENCE_PROMPT, "verification"),
                            (_FACTS_EVIDENCE_PROMPT, "verification"), (MODERATOR_PROMPT, "moderator"),
-                           (REFLECTION_PROMPT, "reflection"), (_PROPOSAL_PROMPT, "reflection"),
+                           (REFLECTION_PROMPT, "reflection"), (_HINT_PROMPT, "reflection"),
+                           (SELECT_PROMPT.partition("{")[0], "moderator"),
                            (_JUDGE_PROMPT, "judge")):
         if system.startswith(prompt):
             return branch
@@ -1413,6 +1414,15 @@ async def respond_after_stall(engine, task, max_turns, heat=0, roles=None):
         if engine.forks and reason:
             # Treat the seeded stall as the task's heat-th reflection, which raises the temperature.
             engine.stalls.batches = heat
+            if heat or roles:
+                # A set temperature or named reviewers replace the moderator's pick for the seeded reflection.
+                pick = engine._pick
+
+                async def unpicked(*args, **kwargs):
+                    engine._pick = pick
+                    return []
+
+                engine._pick = unpicked
             if roles:
                 # Use the requested reviewers for the seeded reflection instead of the usual choice.
                 chosen = [next(role for role in ROLES if role.name == name) for name in roles]
@@ -1662,7 +1672,8 @@ def main():
     parser.add_argument("--seeded", action="store_true",
                         help="start each run from the task's scripted stall (tasks without one are skipped)")
     parser.add_argument("--heat", type=int, choices=range(3), default=0,
-                        help="with --seeded, reflection temperature for the seeded stall (default: 0)")
+                        help="with --seeded, reflection temperature for the seeded stall; 1 and 2 take its fixed "
+                             "order of roles (default: 0, the moderator picks)")
     parser.add_argument("--roles", nargs="+", choices=[role.name for role in ROLES], metavar="ROLE",
                         help="with --seeded, use these reviewer roles for the seeded reflection, such as "
                              "Prerequisites or \"Rebuild and swap\"")

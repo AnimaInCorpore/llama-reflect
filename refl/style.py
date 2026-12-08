@@ -130,8 +130,7 @@ def brief(message, lines=THINKING_LINES):
 # The engine's messages for the user, which the terminal keeps while the web view shows everything else: the
 # model's words, the one-line summaries, and warnings.
 _FOR_USER = (CHAT_MARK, "Check:", "Reflection:", "Plan check:", "Context:", "The reply reached", "Budget: ",
-             "Strategy log unavailable", "Last report unavailable", "Diary unavailable", "Lesson ",
-             "Moderator\nOnly you can settle this")
+             "Strategy log unavailable", "Last report unavailable", "Diary unavailable", "Lesson ")
 
 
 def is_for_user(message):

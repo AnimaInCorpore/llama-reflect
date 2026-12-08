@@ -10,7 +10,6 @@ from . import style
 from .statusbar import StatusBar, wanted
 from .client import LlamaClient, ServerError, ServerProperties
 from .transport import HttpClient
-from .context import FORK_HISTORY
 from .engine import THINKING_MODES, Engine, SYSTEM_PROMPT, TurnLimitError
 from .tools import WorkspaceTools
 from .tree import ConversationTree
@@ -171,11 +170,8 @@ async def _fork_setup(server, model, args, properties):
     size, main_size = fork_properties.context_size, properties.context_size
     if size:
         _status(f"Fork model context: {size:,} tokens per slot")
-    if size and main_size and size < main_size:
-        _status(f"The fork model holds fewer tokens of context than the main model's {main_size:,}, so reviewers that "
-                f"see the whole conversation get older messages shortened sooner.")
     if properties.vision and not fork_properties.vision:
-        _status("The fork model has no image input, so the forks get a note in place of images.")
+        _status("The fork model has no image input, so the forks cannot look at images.")
     return fork_model, fork_properties
 
 
@@ -321,6 +317,8 @@ async def _run(args):
         _status(f"Slot status unavailable ({error})")
     _check_fork_effort(args.fork_effort, fork_properties,
                        "chat template" if fork_model == model else "fork model's chat template")
+    if args.fork_effort is not None and (refusal := await server.rejected_effort(fork_model, args.fork_effort)):
+        raise ValueError(f"The server rejects --fork-effort {args.fork_effort}: {refusal}")
     await _check_thinking(server, model, args, fork_model)
 
     global _PANEL, _WEB
@@ -363,7 +361,7 @@ async def _converse(args, server, model, workspace, properties, fork_model, fork
                     fork_model=fork_model, fork_vision=fork_properties.vision is True,
                     on_progress=on_progress if progress else None, watch=_WEB,
                     compact=not args.no_compact, fork_context_size=fork_properties.context_size,
-                    fork_history=args.fork_history if args.fork_history >= 0 else None, learn=not args.no_lessons)
+                    learn=not args.no_lessons)
     if args.prompt is not None:
         await _submit(engine, args.prompt)
         return
@@ -404,8 +402,9 @@ def main(argv=None):
     parser.add_argument("--no-verify", action="store_true",
                         help="disable verification forks and keep strategic reflection")
     parser.add_argument("--challenge", action="store_true",
-                        help="have critics challenge the plan before the first larger file change of a task, with a "
-                             "moderator ruling on what they prove (default: off)")
+                        help="have critics look at the plan before the first larger file change of a task; a moderator "
+                             "picks them and decides which of their proven findings reach the main branch as hints "
+                             "(default: off)")
     parser.add_argument("--mentor", action="store_true",
                         help="add a mentor to each reflection that fetches public documentation pages, saved under "
                              ".refl/sources/ (default: off)")
@@ -430,10 +429,10 @@ def main(argv=None):
                              "final reports (default: 80)")
     parser.add_argument("--thinking-budget", type=_thinking_budget, metavar="N",
                         help="thinking tokens per request before the server ends the thinking block; -1 sets no "
-                             "limit (default: half of --max-tokens)")
+                             "limit and 0 turns thinking off (default: half of --max-tokens)")
     parser.add_argument("--fork-thinking-budget", type=_thinking_budget, metavar="N",
                         help="thinking tokens per request of a critic, verifier, reviewer, or the moderator; -1 sets "
-                             "no limit (default: 4096, or the main budget if that is smaller)")
+                             "no limit and 0 turns thinking off (default: 4096, or the main budget if that is smaller)")
     parser.add_argument("--timeout", type=_positive_int, default=1200,
                         help="model request timeout in seconds (default: 1200)")
     parser.add_argument("--verbose", action="store_true",
@@ -442,9 +441,6 @@ def main(argv=None):
     parser.add_argument("--no-compact", action="store_true",
                         help="never sum up the older steps as the context fills; only shorten them when a request "
                              "no longer fits")
-    parser.add_argument("--fork-history", type=_thinking_budget, default=FORK_HISTORY, metavar="TOKENS",
-                        help="older conversation that critics, verifiers, and reviewers get whole; beyond it they "
-                             "get one line per older step and the diary (default: %(default)s; -1 for all of it)")
     parser.add_argument("--no-lessons", action="store_true",
                         help="neither record lessons from you in .refl/lessons/ nor give them to the model")
     parser.add_argument("--web", action="store_true",

@@ -183,7 +183,7 @@ class MainTest(unittest.TestCase):
                 self.messages.append(message)
 
         messages = ["read_file a.txt", "Thinking\nHm.", "» I read a.txt.", "reflect grep_search x",
-                    "Strategy\nReflection proposals\nProven ideas", "Reflection: 1 of 3 ideas proven; nothing to try",
+                    "Strategy\nReflection hints\nProven hints", "Reflection: 1 of 3 ideas proven; nothing to try",
                     "Context: 80,000 of 98,304 tokens in use (81%)", "Check: verified: a.txt says a"]
 
         def printed(web):
@@ -198,7 +198,7 @@ class MainTest(unittest.TestCase):
         quiet = printed(web)
         for shown in ("» I read a.txt.", "Reflection: 1 of 3", "Context: 80,000", "Check: verified"):
             self.assertIn(shown, quiet)
-        for hidden in ("read_file a.txt", "Hm.", "grep_search", "Proven ideas"):
+        for hidden in ("read_file a.txt", "Hm.", "grep_search", "Proven hints"):
             self.assertNotIn(hidden, quiet)
         # The page gets every message, the ones the terminal shows too.
         self.assertEqual(web.messages, messages)
@@ -380,9 +380,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(lines, [
             "Fork model: qwen38",
             "Fork model context: 32,768 tokens per slot",
-            "The fork model holds fewer tokens of context than the main model's 65,536, so reviewers that see the "
-            "whole conversation get older messages shortened sooner.",
-            "The fork model has no image input, so the forks get a note in place of images."])
+            "The fork model has no image input, so the forks cannot look at images."])
         self.assertEqual(setup(None, "qwen38")[1][0], "Model list unavailable (/v1/models returned HTTP 404: Not "
                                                       "Found), so --fork-model qwen38 is used unchecked")
 

@@ -253,6 +253,43 @@ class ClientTest(unittest.TestCase):
         fields = {"reasoning_budget_tokens", "reasoning_budget_message", "reasoning_effort"}
         self.assertFalse(fields & (set(payloads[1]) | set(payloads[2])))
 
+    def test_a_budget_of_zero_switches_thinking_off_and_no_limit_is_named(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(request.json)
+            return 200, _REPLY
+
+        async def use(client):
+            await client.complete("qwen", [], [], 2048, thinking_budget=0, reasoning_effort="low")
+            await client.complete("qwen", [], [], 2048, thinking_budget=-1)
+
+        serve(handler, use)
+        zero, unlimited = payloads
+        # Basalt reads a budget of 0 as no limit, so thinking is switched off as well.
+        self.assertEqual((zero["chat_template_kwargs"], zero["reasoning_budget_tokens"]),
+                         ({"enable_thinking": False}, 0))
+        self.assertNotIn("reasoning_effort", zero)
+        # Without the field, a server applies its own configured budget.
+        self.assertEqual(unlimited["reasoning_budget_tokens"], -1)
+        self.assertNotIn("chat_template_kwargs", unlimited)
+        self.assertNotIn("reasoning_budget_message", unlimited)
+
+    def test_a_reasoning_effort_that_the_server_refuses_is_found(self):
+        def handler(request):
+            if request.json.get("reasoning_effort") not in (None, "low"):
+                return 400, {"error": {"message": "unknown reasoning effort 'lo'"}}
+            return 200, {"prompt": "Hi."}
+
+        self.assertEqual(serve(handler, lambda client: client.rejected_effort("qwen", "lo")),
+                         "/apply-template returned HTTP 400: unknown reasoning effort 'lo'")
+        self.assertIsNone(serve(handler, lambda client: client.rejected_effort("qwen", "low")))
+        # A server without the endpoint, or one that refuses the request with or without a level, says nothing
+        # about the level.
+        for status in (404, 400):
+            self.assertIsNone(serve(lambda request: (status, {"error": "no"}),
+                                    lambda client: client.rejected_effort("qwen", "lo")))
+
 
 class TransportTest(unittest.TestCase):
     def test_requests_keep_the_url_path_query_headers_and_text(self):

@@ -85,7 +85,7 @@ let info = {};
 let task = null;              // the running or last task: when it started and ended, and its requests
 const tallies = new Map();    // result word -> how often
 // How a result reads: good, bad, or neither.
-const TONES = { proven: "good", chosen: "good", verified: "good", "to follow": "good",
+const TONES = { proven: "good", chosen: "good", verified: "good", "passed on": "good",
   dropped: "bad", refuted: "bad", false: "bad", dismissed: "bad" };
 
 // In English like the rest of the page, so thousands do not look like the decimal points of the speeds.

@@ -13,10 +13,10 @@ from .test_tools import png
 
 from refl.reflection import REFLECTION_PROMPT
 from refl.challenge import CHALLENGE_PROMPT, SIMPLIFY_PROMPT
-from refl.moderator import CHECK_PROMPT, CHOICE_PROMPT, MODERATOR_PROMPT, RULING_PROMPT
+from refl.moderator import CHOICE_PROMPT, MODERATOR_PROMPT, RULING_PROMPT
 from refl.tree import ConversationTree
 
-from .fakes import call, make_engine, reflection_route, text, verdict
+from .fakes import call, make_engine, picked, reflection_route, text, verdict
 
 
 def _choose(route, role):
@@ -38,13 +38,14 @@ class EngineTest(unittest.TestCase):
                    text("The investigation is still open."), text("Next turn.")]
         engine, server, _ = make_engine(self.root, replies, max_requests=12, route=reflection_route())
         self.assertEqual(asyncio.run(engine.respond("Fix it.")), "The investigation is still open.")
-        self.assertEqual(len(server.requests), 12)
+        # The moderator's pick of the reviewers counts like any other request.
+        self.assertEqual((len(server.picks), len(server.requests)), (1, 11))
         self.assertTrue(any(node.branch_type == "reflection" for node in engine.tree.nodes))
         self.assertTrue(any(node.branch_type == "verification" for node in engine.tree.nodes))
         self.assertEqual(server.requests[-1]["tools"], [])
         self.assertIsNone(engine.total_requests_left)
         self.assertEqual(asyncio.run(engine.respond("Continue.")), "Next turn.")
-        self.assertEqual(len(server.requests), 13)
+        self.assertEqual(len(server.requests), 12)
         stored = json.loads(engine.tree.path.read_text(encoding="utf-8"))
         self.assertTrue(stored["nodes"])
 
@@ -85,7 +86,7 @@ class EngineTest(unittest.TestCase):
         replies = [call("write_file", path="new.txt", content="line\n" * 10), text("No changes yet.")]
         engine, server, _ = make_engine(self.root, replies, challenge=True, route=route, max_requests=6)
         self.assertEqual(asyncio.run(engine.respond("Create new.txt.")), "No changes yet.")
-        self.assertEqual(len(server.requests), 6)
+        self.assertEqual((len(server.picks), len(server.requests)), (1, 5))
         self.assertTrue(any(node.branch_type == "challenge" for node in engine.tree.nodes))
         self.assertFalse((self.root / "new.txt").exists())
 
@@ -93,7 +94,7 @@ class EngineTest(unittest.TestCase):
         engine, server, _ = make_engine(self.root, [], route=reflection_route(), max_requests=3)
         engine.tree.append({"role": "user", "content": "Review the failed check."})
         asyncio.run(engine.reflect())
-        self.assertLessEqual(len(server.requests), 3)
+        self.assertLessEqual(len(server.picks) + len(server.requests), 3)
         self.assertIsNone(engine.total_requests_left)
         self.assertIsNone(engine.batch_left)
         self.assertTrue(engine.tree.path.is_file())
@@ -232,7 +233,7 @@ class EngineTest(unittest.TestCase):
         asyncio.run(engine.respond("Check."))
         budgets = [request["thinking_budget"] for request in server.requests]
         self.assertEqual(budgets, [10000, 4096, 4096, 10000])
-        for main, fork, expected in ((100, None, 100), (10000, 500, 500), (10000, -1, None)):
+        for main, fork, expected in ((100, None, 100), (10000, 500, 500), (10000, -1, -1), (10000, 0, 0)):
             engine, server, _ = make_engine(self.root, [text(_CLAIM), call("read_file", path="status.txt"),
                                                         verdict(), text("Done.")],
                                             thinking_budget=main, fork_thinking_budget=fork)
@@ -355,25 +356,26 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len(brief["messages"]), 2)
         self.assertNotIn("You are Reflect", brief["system"])
         self.assertIn("Your role: Switch tools.", brief["system"])
-        # The main branch, the reviewers with the whole conversation, and the brief ones get the dependency rule.
-        # The verdict and the moderator propose nothing, so they do not.
+        # The main branch and the reviewers get the dependency rule. Verifiers and the moderator propose nothing,
+        # so they do not.
         rule = "Do not install packages or add dependencies."
         self.assertTrue(all(rule in request["system"] for request in server.requests
-                            if not request["system"].startswith(("Compare the exact claim", "Compare each numbered fact",
-                                                                   MODERATOR_PROMPT))))
+                            if not request["system"].startswith((
+                                "Compare the exact claim", "Compare each numbered fact",
+                                "You are Reflect's read-only verifier", MODERATOR_PROMPT))))
         self.assertEqual(brief["temperature"], 0.3)
         summary = brief["messages"][1]["content"]
-        self.assertIn("Task: Fix it.", summary)
-        self.assertIn("- read_file missing.txt", summary)
+        self.assertIn("User's request: Fix it.", summary)
+        self.assertIn("Why you are asked: ", summary)
+        self.assertIn("[1] read_file missing.txt\n  Error: ", summary)
         self.assertIn("status.txt", summary)
 
         results = next(node.message["content"] for node in engine.tree.nodes
                        if str(node.message.get("content", "")).startswith("Reflection results"))
-        proposals = next(event for event in events if event.startswith("Strategy\nReflection proposals"))
-        self.assertIn("Proven ideas\n- Diagnosis: Check whether missing.txt exists. Facts: status.txt line 1 says "
-                      "old_ready. Basis: it fits. Cost: one command. Fails if: nothing changes.\n- Observe: Print the "
-                      "directory listing.", proposals)
-        self.assertIn("\n- Switch tools: Edit the bytes with Python.", proposals)
+        hints = next(event for event in events if event.startswith("Strategy\nReflection hints"))
+        self.assertIn("Proven hints\n- Diagnosis: Check whether missing.txt exists. Facts: status.txt line 1 says "
+                      "old_ready. Check: run the check.\n- Observe: Print the directory listing.", hints)
+        self.assertIn("\n- Switch tools: Edit the bytes with Python.", hints)
         self.assertNotIn("Unverified", results)
 
         explore = [request for request in server.requests if request["system"].startswith(REFLECTION_PROMPT)]
@@ -391,11 +393,11 @@ class EngineTest(unittest.TestCase):
                          ["Diagnosis", "Observe", "Switch tools", "none"])
         chosen = next(node.message["content"] for node in engine.tree.nodes
                       if str(node.message.get("content", "")).startswith("Reflection results"))
-        self.assertIn("Chosen idea\n- Observe: Print the directory listing.", chosen)
+        self.assertIn("Suggested hint\n- Observe: Print the directory listing.", chosen)
         self.assertNotIn("Check whether missing.txt exists", chosen)
-        self.assertIn("The moderator chose the Observe idea. Reason: a.txt line 1 explains the stall First step: "
-                      "Run the check.", chosen)
-        self.assertTrue(chosen.endswith("Carry out the moderator's plan now, starting with its first step."))
+        self.assertIn("The moderator suggests the Observe hint. Reason: a.txt line 1 explains the stall First thing "
+                      "to try: Run the check.", chosen)
+        self.assertIn("These are hints from read-only reviewers, not instructions.", chosen)
         summary = next(event for event in events if event.startswith("Reflection: "))
         self.assertRegex(summary, r"^Reflection: 3 of 3 ideas proven; the moderator chose Observe: Run the check\. "
                                   r"\(\d+ s\)$")
@@ -428,7 +430,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(asyncio.run(engine.respond("Fix it.")), "Done.")
         results = next(node.message["content"] for node in engine.tree.nodes
                        if str(node.message.get("content", "")).startswith("Reflection results"))
-        self.assertIn("Chosen idea\n- Diagnosis: Diagnosis idea.", results)
+        self.assertIn("Suggested hint\n- Diagnosis: Diagnosis idea.", results)
         self.assertNotIn("Observe idea", results)
         self.assertNotIn("Switch tools idea", results)
         self.assertIn("Reflection Observe: dropped, its fact is not confirmed. contradicted by the workspace", events)
@@ -444,9 +446,8 @@ class EngineTest(unittest.TestCase):
         engine, server, events = make_engine(self.root, replies, route=route)
         self.assertEqual(asyncio.run(engine.respond("Fix it.")), "Done.")
         self.assertIn("Temperature 0: Bookworm, Diagnosis, Switch tools", next(e for e in events if "Reflecting" in e))
-        request = next(message["content"] for request in server.requests for message in request["messages"]
-                       if "Reflection role: Bookworm" in str(message.get("content")))
-        self.assertIn("Project documents\nAGENTS.md", request)
+        request = next(request for request in server.requests if "Your role: Bookworm." in request["system"])
+        self.assertIn("Project documents\nAGENTS.md", request["messages"][1]["content"])
 
     def test_a_mentor_fetches_a_page_and_argues_from_its_saved_copy(self):
         from refl import web
@@ -566,7 +567,8 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(asyncio.run(engine.respond("Fix it.")), "Done.")
         results = next(node.message["content"] for node in engine.tree.nodes
                        if str(node.message.get("content", "")).startswith("Reflection results"))
-        self.assertIn("- Diagnosis: Diagnosis idea. Facts: status.txt line 1 says old_ready. Basis: it fits.", results)
+        self.assertIn("- Diagnosis: Diagnosis idea. Facts: status.txt line 1 says old_ready. Check: run the check.",
+                      results)
         self.assertIn("(1 of 2 facts confirmed.) Refuted: wrong line 5 pushes", results)
         self.assertIn("Reflection Observe: dropped, none of its 2 facts is confirmed. contradicted by the workspace",
                       events)
@@ -574,7 +576,7 @@ class EngineTest(unittest.TestCase):
                         if request["system"].startswith("Compare each numbered fact"))
         self.assertEqual(verifier["response_format"]["schema"]["properties"]["verdicts"]["maxItems"], 2)
         reviewer = next(request for request in server.requests if request["response_format"]
-                        and "proposal" in request["response_format"]["schema"]["properties"])
+                        and "hint" in request["response_format"]["schema"]["properties"])
         self.assertEqual(reviewer["response_format"]["schema"]["properties"]["facts"]["maxItems"], 3)
         self.assertIn("Be short and concise", reviewer["system"])
 
@@ -584,7 +586,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(asyncio.run(engine.respond("Fix it.")), "Done.")
         results = next(node.message["content"] for node in engine.tree.nodes
                        if str(node.message.get("content", "")).startswith("Reflection results"))
-        self.assertIn("No reviewer idea rested on facts that a verifier could confirm.", results)
+        self.assertIn("No reviewer hint rested on facts that a verifier could confirm.", results)
         # The note must not claim confirmed facts that no idea had.
         self.assertNotIn("A verifier confirmed", results)
         self.assertIn("Take the observed stall itself as the finding.", results)
@@ -598,7 +600,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(asyncio.run(engine.respond("Fix it.")), "Done.")
         results = next(node.message["content"] for node in engine.tree.nodes
                        if str(node.message.get("content", "")).startswith("Reflection results"))
-        self.assertIn("Proven ideas\n- Diagnosis: Diagnosis idea.", results)
+        self.assertIn("Proven hints\n- Diagnosis: Diagnosis idea.", results)
         self.assertTrue(any(event.startswith("Moderator\nNo answer:") for event in events))
 
     def test_the_moderator_may_choose_no_idea(self):
@@ -607,7 +609,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(asyncio.run(engine.respond("Fix it.")), "Done.")
         results = next(node.message["content"] for node in engine.tree.nodes
                        if str(node.message.get("content", "")).startswith("Reflection results"))
-        self.assertIn("The moderator found that no proven idea serves the user's request.", results)
+        self.assertIn("The moderator found that no proven hint serves the user's request.", results)
         self.assertNotIn("Diagnosis idea", results)
 
     def test_brief_shows_what_writes_changed(self):
@@ -618,8 +620,53 @@ class EngineTest(unittest.TestCase):
         ])
         asyncio.run(engine.respond("Write a.txt."))
         brief = engine._brief(engine.tree.head, "A reason.")
-        self.assertIn("- write_file a.txt (content: alpha\\nbeta)\n  Wrote a.txt\n", brief)
-        self.assertIn('- edit_file a.txt (replaced "beta" with "say("gamma")")\n  Edited a.txt', brief)
+        self.assertIn("[1] write_file a.txt (content: alpha\\nbeta)\n  Wrote a.txt\n", brief)
+        self.assertIn('[2] edit_file a.txt (replaced "beta" with "say("gamma")")\n  Edited a.txt', brief)
+
+    def test_the_moderator_picks_the_reviewers_and_what_each_one_sees(self):
+        (self.root / "a.txt").write_text("a\n", encoding="utf-8")
+        reviewers = reflection_route()
+
+        def route(request):
+            if request["system"].startswith("You pick the reflectors"):
+                return picked(("Diagnosis", "Why is missing.txt not there?", [2]))
+            return reviewers(request)
+
+        replies = [call("read_file", path="a.txt"), call("read_file", path="missing.txt"),
+                   call("read_file", path="missing.txt"), text("Done.")]
+        engine, server, events = make_engine(self.root, replies, route=route)
+        self.assertEqual(asyncio.run(engine.respond("Fix it.")), "Done.")
+        self.assertIn("Picked for this problem: Diagnosis\n", next(e for e in events if "Reflecting" in e))
+        # The pick is made from the problem and a line on when each role fits.
+        pick = server.picks[0]
+        self.assertEqual((pick["tools"], len(pick["messages"])), ([], 2))
+        content = pick["messages"][1]["content"]
+        for part in ("Why you are asked: ", "[1] read_file a.txt", "- Diagnosis: the cause of a failure is unclear"):
+            self.assertIn(part, content)
+        # Only the picked role runs, with its question and the results it needs.
+        roles = [request["system"] for request in server.requests if "Your role: " in request["system"]]
+        self.assertEqual({system.split("Your role: ")[1].split(".")[0] for system in roles}, {"Diagnosis"})
+        brief = next(request for request in server.requests if "Your role: Diagnosis." in request["system"])
+        summary = brief["messages"][1]["content"]
+        self.assertIn("What to find out: Why is missing.txt not there?", summary)
+        self.assertIn("[2] read_file missing.txt", summary)
+        self.assertNotIn("[1] read_file a.txt", summary)
+        self.assertIn(engine.diary_path, summary)
+
+        asyncio.run(engine.reflect())
+        self.assertIn("Already tried in this task: Diagnosis", server.picks[1]["messages"][1]["content"])
+
+    def test_the_moderators_pick_is_read_in_the_shapes_the_model_chooses(self):
+        from refl.moderator import selection_of
+        names = ["Diagnosis", "Observe", "Simpler plan"]
+        entries = [{"role": "diagnosis", "question": "Why?\n", "steps": ["2", 3, "x"]}, {"role": "Diagnosis"},
+                   {"role": "Nobody"}, "Observe", {"role": "Simpler plan", "steps": "1"}]
+        expected = [("Diagnosis", "Why?", [2, 3]), ("Simpler plan", "", [])]
+        for answer in ({"reflectors": entries}, entries):
+            self.assertEqual(selection_of(answer, names, 3), expected)
+        self.assertEqual(selection_of({"reflectors": entries}, names, 1), expected[:1])
+        for answer in (None, {}, {"reflectors": "Diagnosis"}, "Diagnosis"):
+            self.assertEqual(selection_of(answer, names, 3), [])
 
     def test_thinking_modes(self):
         replies = [text(_CLAIM), call("read_file", path="status.txt"), verdict(), text("Done.")]
@@ -796,9 +843,10 @@ class EngineTest(unittest.TestCase):
         engine, server, _ = make_engine(self.root, [text("Done.")], forks=False)
         asyncio.run(engine.respond("hi"))
         self.assertEqual(server.requests[0]["thinking_budget"], default_thinking_budget(256))
+        # -1 is sent as it is: a request without a budget gets the one that the server is configured with.
         engine, server, _ = make_engine(self.root, [text("Done.")], forks=False, thinking_budget=-1)
         asyncio.run(engine.respond("hi"))
-        self.assertIsNone(server.requests[0]["thinking_budget"])
+        self.assertEqual(server.requests[0]["thinking_budget"], -1)
 
     def test_a_thinking_block_cut_at_its_budget_is_reported(self):
         # llama-server writes the sentence that the request names, and Basalt writes its own.
@@ -849,9 +897,7 @@ class EngineTest(unittest.TestCase):
         fork = [request for request in server.requests if request["system"].startswith("You are Reflect's read-only")]
         self.assertTrue(main and fork)
         self.assertTrue(all(images(request) == 1 for request in main[1:]))
-        self.assertEqual(images(fork[0]), 0)
-        self.assertTrue(any("The image went to the main branch." in str(message["content"])
-                            for message in fork[0]["messages"]))
+        self.assertEqual((images(fork[0]), len(fork[0]["messages"])), (0, 2))
         # The session keeps the image.
         self.assertTrue(any('"image": "data:image/png' in str(node.message.get("content"))
                             for node in engine.tree.nodes))
@@ -905,15 +951,13 @@ if __name__ == "__main__":
 _LARGE = "".join(f"line {number}\n" for number in range(5))
 
 
-def _critic_route(objections, verdicts=None, rulings=None, checks=None, explore=True, simpler=""):
+def _critic_route(objections, verdicts=None, rulings=None, explore=True, simpler=""):
     """Answer the forks of a plan challenge by their content, so their order does not matter.
 
     `objections` maps a critic to its objection, `verdicts` a word in a finding to the verifier's status, and
     `simpler` is the simplifier's strategy, empty for none. `rulings` maps a critic to the moderator's ruling,
-    follow by default, and `checks` lists the moderator's checks of the revised plan in turn, complied by default.
+    follow by default.
     """
-    checks = list(checks or [])
-
     def route(request):
         system, schema = request["system"], (request["response_format"] or {}).get("schema", {})
         properties = schema.get("properties", {})
@@ -938,9 +982,6 @@ def _critic_route(objections, verdicts=None, rulings=None, checks=None, explore=
                 answer[number] = {"reason": f"status.txt line 1 bears on {critic}",
                                   "ruling": (rulings or {}).get(critic, "follow")}
             return text(json.dumps(answer))
-        if system.startswith(MODERATOR_PROMPT) and CHECK_PROMPT in system:
-            status = checks.pop(0) if checks else "complied"
-            return text(json.dumps({"reason": "The plan still writes old_ready.", "status": status}))
         if "status" in properties:
             claim = request["messages"][1]["content"].split("\n\nCurrent evidence")[0]
             status = next(status for word, status in (verdicts or {}).items() if word in claim)
@@ -960,7 +1001,7 @@ class ChallengeTest(unittest.TestCase):
 
     def test_the_panel_hears_each_critic_the_moderator_and_the_main_branch(self):
         route = _critic_route({"Requirements": "It keeps old_ready"}, verdicts={"old_ready": "supported"})
-        replies = [call("write_file", path="app.py", content=_LARGE), text("I will write new_ready."),
+        replies = [call("write_file", path="app.py", content=_LARGE),
                    call("write_file", path="app.py", content=_LARGE), text("Done.")]
         reports = []
         engine, _, _ = make_engine(self.root, replies, challenge=True, route=route,
@@ -976,8 +1017,8 @@ class ChallengeTest(unittest.TestCase):
         self.assertIn(("Requirements", "objection proven", "good"), actors)
         self.assertIn(("Environment", "nothing found", "quiet"), actors)
         self.assertIn(("Moderator", "ruling", "work"), actors)
-        self.assertIn(("Moderator", "1 follow", "good"), actors)
-        self.assertIn(("Main branch", "revising its plan", "work"), actors)
+        self.assertIn(("Moderator", "picking reflectors", "work"), actors)
+        self.assertIn(("Moderator", "1 passed on", "good"), actors)
         critics = [report["critics"] for report in reports if "critics" in report]
         self.assertEqual((critics[0], critics[-1]), ((0, 6), (6, 6)))
         # With a panel listening, every request streams, and each actor's tokens arrive as they come.
@@ -993,14 +1034,12 @@ class ChallengeTest(unittest.TestCase):
         (Path(self.root) / "docs" / "speed.md").write_text("Dead end: a cache of app.py results.\n", encoding="utf-8")
         route = _critic_route({"Bookworm": "docs/speed.md line 1 records the cache as a dead end"},
                               verdicts={"dead end": "supported"})
-        replies = [call("write_file", path="app.py", content=_LARGE), text("I will not add the cache."),
+        replies = [call("write_file", path="app.py", content=_LARGE),
                    call("write_file", path="app.py", content=_LARGE), text("Done.")]
         engine, server, events = make_engine(self.root, replies, challenge=True, route=route)
         self.assertEqual(asyncio.run(engine.respond("Write app.py.")), "Done.")
-        request = next(request for request in server.requests if "Critic role: Bookworm" in str(request["messages"]))
-        brief = next(message["content"] for message in request["messages"]
-                     if "Critic role: Bookworm" in str(message.get("content")))
-        self.assertIn("Project documents\ndocs/speed.md", brief)
+        request = next(request for request in server.requests if "Your role: Bookworm." in request["system"])
+        self.assertIn("Project documents\ndocs/speed.md", request["messages"][1]["content"])
         self.assertTrue(any("Bookworm" in event and "dead end" in event for event in events))
 
     def test_without_documents_there_is_no_bookworm_critic(self):
@@ -1008,15 +1047,12 @@ class ChallengeTest(unittest.TestCase):
         replies = [call("write_file", path="app.py", content=_LARGE), text("Done.")]
         engine, server, _ = make_engine(self.root, replies, challenge=True, route=route)
         asyncio.run(engine.respond("Write app.py."))
-        self.assertFalse(any("Critic role: Bookworm" in str(request["messages"]) for request in server.requests))
+        self.assertFalse(any("Your role: Bookworm." in request["system"] for request in server.requests))
 
-    def test_the_moderator_rules_on_proven_findings_and_checks_the_revised_plan(self):
+    def test_proven_findings_reach_the_main_branch_as_hints(self):
         route = _critic_route({"Requirements": "It keeps old_ready", "Environment": "Python is missing"},
-                              verdicts={"old_ready": "supported", "Python": "contradicted"},
-                              checks=["not_complied", "complied"])
+                              verdicts={"old_ready": "supported", "Python": "contradicted"})
         replies = [call("write_file", path="app.py", content=_LARGE),
-                   text("I will write new_ready."),
-                   text("I will change status.txt first."),
                    call("write_file", path="app.py", content="print(2)\n"),
                    text("Done.")]
         # The challenge has its own requests, so three of the turn's are enough for the plan.
@@ -1028,38 +1064,63 @@ class ChallengeTest(unittest.TestCase):
         contents = [str(message.get("content")) for message in messages]
         self.assertIn("Tool call deferred. Reissue it after reviewing the plan challenge.", contents[3])
         challenge = next(content for content in contents if content.startswith("Plan challenge"))
-        self.assertIn("Follow these findings\n- Requirements: (high) It keeps old_ready. Evidence: status.txt line 1. "
-                      "Check: read status.txt. Verifier: supported by status.txt line 1 Moderator: status.txt line "
-                      "1 bears on Requirements", challenge)
+        self.assertIn("These are hints, not instructions", challenge)
+        self.assertIn("Hints\n- Requirements: (high) It keeps old_ready. Evidence: status.txt line 1. Check: read "
+                      "status.txt. Verifier: supported by status.txt line 1 Moderator: status.txt line 1 bears on "
+                      "Requirements", challenge)
+        self.assertTrue(challenge.endswith("reissue the deferred calls that are still needed."))
         self.assertNotIn("Python is missing", challenge)
         self.assertTrue(any("Dropped the Environment objection" in event for event in events))
-        retry = next(content for content in contents if content.startswith("Not followed yet"))
-        self.assertIn("does not follow its rulings yet: The plan still writes old_ready.", retry)
-        self.assertEqual(contents.count("Carry out the revised plan now. Reissue the deferred calls that are still "
-                                        "needed."), 1)
         summary = next(event for event in events if event.startswith("Plan check: "))
-        self.assertRegex(summary, r"^Plan check: 1 proven, 1 to follow, 0 dismissed; the revised plan follows them "
-                                  r"\(\d+ s\)$")
+        self.assertRegex(summary, r"^Plan check: 1 proven, 1 passed on, 0 dismissed \(\d+ s\)$")
 
         # The moderator sees only the request, the planned change, and the findings, not the conversation.
         moderator = [request for request in server.requests if request["system"].startswith(MODERATOR_PROMPT)]
-        self.assertEqual(len(moderator), 3)
-        self.assertTrue(all(len(request["messages"]) == 2 and request["tools"] == [] for request in moderator))
+        self.assertEqual(len(moderator), 1)
+        self.assertEqual((len(moderator[0]["messages"]), moderator[0]["tools"]), (2, []))
         self.assertTrue(moderator[0]["messages"][1]["content"].startswith(
             "User's request: Write app.py.\n\nPlanned change: write_file app.py\n\nFindings"))
-        self.assertIn("The main branch's revised plan\nI will write new_ready.", moderator[1]["messages"][1]["content"])
         # Each critic, verifier, and moderator question has its own session: six critics and the simplifier
-        # minus four without an objection, the verifiers of two objections, and three moderator questions.
+        # minus one without documents, the verifiers of two objections, and the moderator's rulings.
         stem = engine.tree.path.stem
         forks = {request["session"] for request in server.requests if request["session"] != stem}
-        self.assertEqual(len(forks), 6 + 2 + 3)
-        # Every critic sees the user's request in its task.
-        self.assertTrue(all("User's request: Write app.py." in request["messages"][-1]["content"]
-                            for request in server.requests if request["system"].startswith(CHALLENGE_PROMPT)
-                            and request["tools"]))
+        self.assertEqual(len(forks), 6 + 2 + 1)
+        # Every critic sees the user's request and the change it is about.
+        for request in server.requests:
+            if request["system"].startswith(CHALLENGE_PROMPT) and request["tools"]:
+                brief = request["messages"][-1]["content"]
+                self.assertIn("User's request: Write app.py.", brief)
+                self.assertIn("Planned first change, held back until you answer:\nwrite_file app.py\nContent:\n"
+                              "line 0", brief)
+        # The verifier of an objection sees the claim and the change, not the conversation.
+        verifier = next(request for request in server.requests
+                        if request["system"].startswith("You are Reflect's read-only verifier"))
+        self.assertEqual(len(verifier["messages"]), 2)
+        self.assertIn("The planned change, not made yet:\nwrite_file app.py", verifier["messages"][1]["content"])
+        self.assertNotIn("User's request", verifier["messages"][1]["content"])
         # A saved session with challenge and moderator branches loads again.
         resumed = ConversationTree(engine.tree.path.parent, "system", resume=stem)
         self.assertEqual(len(resumed.nodes), len(engine.tree.nodes))
+
+    def test_the_moderator_picks_the_critics_for_the_plan(self):
+        critics = _critic_route({"Security": "It keeps old_ready"}, verdicts={"old_ready": "supported"})
+
+        def route(request):
+            if request["system"].startswith("You pick the reflectors"):
+                return picked(("Security", "Does app.py handle input?", []))
+            return critics(request)
+
+        replies = [call("write_file", path="app.py", content=_LARGE),
+                   call("write_file", path="app.py", content=_LARGE), text("Done.")]
+        engine, server, _ = make_engine(self.root, replies, challenge=True, route=route)
+        self.assertEqual(asyncio.run(engine.respond("Write app.py.")), "Done.")
+        self.assertIn("Planned first change:\nwrite_file app.py\nContent:\nline 0",
+                      server.picks[0]["messages"][1]["content"])
+        roles = {request["system"].split("Your role: ")[1].split(".")[0] for request in server.requests
+                 if "Your role: " in request["system"]}
+        self.assertEqual(roles, {"Security"})
+        brief = next(request for request in server.requests if "Your role: Security." in request["system"])
+        self.assertIn("What to find out: Does app.py handle input?", brief["messages"][1]["content"])
 
     def test_a_dismissed_finding_never_reaches_the_main_branch(self):
         route = _critic_route({"Quality": "It duplicates read_status"}, verdicts={"duplicates": "supported"},
@@ -1091,12 +1152,9 @@ class ChallengeTest(unittest.TestCase):
         self.assertEqual(asyncio.run(engine.respond("Write c.")), "Done.")
         self.assertEqual(sum(event.startswith("Challenge\nLooking for reasons") for event in events), 2)
 
-    def test_a_proven_simpler_strategy_the_moderator_follows_must_be_taken(self):
-        route = _critic_route({}, verdicts={"Edit line 1": "supported"}, simpler="Edit line 1 of status.txt",
-                              checks=["not_complied", "complied"])
+    def test_a_proven_simpler_strategy_reaches_the_main_branch_as_a_hint(self):
+        route = _critic_route({}, verdicts={"Edit line 1": "supported"}, simpler="Edit line 1 of status.txt")
         replies = [call("write_file", path="update.py", content=_LARGE),
-                   text("I keep the script."),
-                   text("I switch to the single edit."),
                    call("edit_file", path="status.txt", old_text="old_ready", new_text="new_ready"),
                    text("Done.")]
         engine, server, events = make_engine(self.root, replies, challenge=True, route=route)
@@ -1106,49 +1164,33 @@ class ChallengeTest(unittest.TestCase):
 
         contents = [str(message.get("content")) for message in engine.tree.messages(engine.tree.head)]
         challenge = next(content for content in contents if content.startswith("Plan challenge"))
-        self.assertIn("Follow these findings\n- Simpler plan: Goal: status.txt says new_ready. Simpler strategy: "
-                      "Edit line 1 of status.txt. Relies on: status.txt. Saves: one edit instead of a script. Keeps: "
-                      "keeps line 1. Verifier: supported by status.txt line 1", challenge)
+        self.assertIn("Hints\n- Simpler plan: Simpler strategy: Edit line 1 of status.txt. Relies on: status.txt. "
+                      "Keeps: keeps line 1. Verifier: supported by status.txt line 1", challenge)
         # The verifier checks what the strategy rests on today, not a prediction that it will work.
         claim = next(event for event in events if event.startswith("Verifying The workspace has"))
         self.assertEqual(claim, "Verifying The workspace has what this strategy relies on, and it does what the "
                                 "strategy needs: status.txt. The request and any spec or tests in the workspace set "
                                 "no requirement beyond these: keeps line 1. Strategy: Edit line 1 of status.txt")
-        self.assertTrue(any(content.startswith("Not followed yet") for content in contents))
         # The simplifier states the goal before its strategy.
         schema = next(request["response_format"]["schema"] for request in server.requests
                       if request["response_format"] and "simpler_plan" in request["response_format"]["schema"]["properties"])
         self.assertEqual(schema["required"][:2], ["goal", "simpler_plan"])
 
-    def test_the_user_is_asked_when_the_moderator_rules_so(self):
+    def test_a_finding_that_may_conflict_with_the_request_is_marked_for_the_main_branch(self):
         route = _critic_route({"Requirements": "It keeps old_ready"}, verdicts={"old_ready": "supported"},
                               rulings={"Requirements": "ask_user"})
-        question = ("I was about to write app.py, but status.txt still says old_ready. Should app.py replace it, "
-                    "or keep it?")
+        question = "status.txt still says old_ready. Should app.py replace it, or keep it?"
         replies = [call("write_file", path="app.py", content=_LARGE), text(question)]
         engine, server, events = make_engine(self.root, replies, challenge=True, route=route)
         self.assertEqual(asyncio.run(engine.respond("Write app.py.")), question)
-        # The deferred change stays unmade, and the turn ends with the question.
         self.assertFalse((self.root / "app.py").exists())
         self.assertFalse(server.replies)
-        self.assertTrue(any(event.startswith("Moderator\nOnly you can settle this") for event in events))
-        ask = server.requests[-1]
-        self.assertEqual(ask["tools"], [])
-        self.assertTrue(ask["messages"][-1]["content"].startswith("For the user"))
-        self.assertIn("ask one or two precise questions about how the user wants the request specified",
-                      ask["messages"][-1]["content"])
-        self.assertEqual(engine.tree.nodes[engine.tree.head].message["content"], question)
-
-    def test_the_user_is_asked_when_the_plan_twice_fails_the_rulings(self):
-        route = _critic_route({"Requirements": "It keeps old_ready"}, verdicts={"old_ready": "supported"},
-                              checks=["not_complied", "not_complied"])
-        replies = [call("write_file", path="app.py", content=_LARGE),
-                   text("It does not apply."), text("It still does not apply."), text("How should I proceed?")]
-        engine, server, events = make_engine(self.root, replies, challenge=True, route=route)
-        self.assertEqual(asyncio.run(engine.respond("Write app.py.")), "How should I proceed?")
-        self.assertFalse((self.root / "app.py").exists())
-        self.assertFalse(server.replies)
-        self.assertIn("the revised plan still does not follow these", server.requests[-1]["messages"][-1]["content"])
+        contents = [str(message.get("content")) for message in engine.tree.messages(engine.tree.head)]
+        challenge = next(content for content in contents if content.startswith("Plan challenge"))
+        self.assertIn("These may conflict with the request as stated. If one does, ask the user before you change "
+                      "anything:\n- Requirements: (high) It keeps old_ready.", challenge)
+        self.assertRegex(next(event for event in events if event.startswith("Plan check: ")),
+                         r"^Plan check: 1 proven, 1 passed on, 0 dismissed \(\d+ s\)$")
 
     def test_a_simpler_strategy_that_misses_a_requirement_is_dropped(self):
         route = _critic_route({}, verdicts={"Delete": "contradicted"}, simpler="Delete status.txt")
@@ -1208,12 +1250,12 @@ class ChallengeTest(unittest.TestCase):
     def test_a_challenge_stops_at_its_own_request_budget(self):
         route = _critic_route({"Requirements": "It keeps old_ready"}, verdicts={"old_ready": "supported"},
                               explore=False)
-        # Five requests give the first critic its answer and its verifier one step. The third critic and the
-        # verdict find the budget used up, so the objection stays unproven and is dropped.
+        # Six requests: one picks the critics, and the first critic gets its answer and its verifier one step. The
+        # third critic and the verdict find the budget used up, so the objection stays unproven and is dropped.
         replies = [call("write_file", path="a.txt", content=_LARGE),
                    call("write_file", path="a.txt", content="a\n"), text("Done.")]
         engine, _, events = make_engine(self.root, replies, challenge=True, route=route)
-        with mock.patch("refl.engine.CHALLENGE_REQUESTS", 5):
+        with mock.patch("refl.engine.CHALLENGE_REQUESTS", 6):
             self.assertEqual(asyncio.run(engine.respond("Write a.")), "Done.")
         self.assertIn("Challenge Edge cases: The plan challenge used all of its requests.", events)
         challenge = next(node.message["content"] for node in engine.tree.nodes

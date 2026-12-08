@@ -254,7 +254,7 @@ async def run_plain(problem, workspace, args):
     try:
         await asyncio.wait_for(
             server.complete(model, messages, [], args.max_tokens, thinking=args.thinking != "off",
-                            thinking_budget=budget if budget >= 0 else None), args.deadline)
+                            thinking_budget=budget), args.deadline)
     except asyncio.TimeoutError:
         outcome = "deadline"
     except ServerError as error:

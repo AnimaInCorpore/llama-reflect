@@ -15,7 +15,10 @@ _BASALT_CONTEXT_ERROR = re.compile(
 
 
 class ServerError(RuntimeError):
-    """An unavailable llama-server or an invalid completion response."""
+    """An unavailable llama-server or an invalid completion response. `status` is the HTTP status of a refused
+    request."""
+
+    status = None
 
 
 class TokenLimitError(ServerError):
@@ -150,7 +153,9 @@ class LlamaClient:
                 if match:
                     tokens, reply_tokens, n_ctx = map(int, match.groups())
                     raise ContextLimitError(tokens, n_ctx, reply_tokens=reply_tokens)
-            raise ServerError(f"{path} returned HTTP {response.status}: {detail or response.reason}")
+            error = ServerError(f"{path} returned HTTP {response.status}: {detail or response.reason}")
+            error.status = response.status
+            raise error
         return data
 
     async def check_health(self):
@@ -211,13 +216,15 @@ class LlamaClient:
             raise ServerError("Unexpected /slots response")
         return slots
 
-    async def apply_template(self, messages, tools, *, model=None, template_kwargs=None):
+    async def apply_template(self, messages, tools, *, model=None, template_kwargs=None, reasoning_effort=None):
         """Render messages with the server's chat template without running the model."""
         payload = {"messages": messages, "tools": tools}
         if model is not None:
             payload["model"] = model
         if template_kwargs is not None:
             payload["chat_template_kwargs"] = template_kwargs
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
         data = await self._request("POST", "/apply-template", json=payload, timeout=30)
         prompt = data.get("prompt") if isinstance(data, dict) else None
         if not isinstance(prompt, str):
@@ -239,6 +246,27 @@ class LlamaClient:
             return None
         return on != off
 
+    async def rejected_effort(self, model, effort):
+        """The server's reason if it refuses every request with this reasoning effort, or None if it takes it or
+        cannot say.
+
+        Basalt lists no levels in /props and answers a level it does not know with HTTP 400, so a mistyped one
+        would fail each request that names it.
+        """
+        messages = [{"role": "system", "content": "Answer briefly."}, {"role": "user", "content": "Hi."}]
+        try:
+            await self.apply_template(messages, [], model=model, reasoning_effort=effort)
+        except ServerError as error:
+            if error.status != 400:
+                return None
+            # The same request without the level must work, or the level is not what the server refused.
+            try:
+                await self.apply_template(messages, [], model=model)
+            except ServerError:
+                return None
+            return str(error)
+        return None
+
     async def complete(self, model, messages, tools, max_tokens, *, response_format=None, temperature=0.0,
                        thinking=True, tool_choice=None, thinking_budget=None, reasoning_effort=None, session=None,
                        on_text=None, on_usage=None):
@@ -259,16 +287,19 @@ class LlamaClient:
             payload["response_format"] = response_format
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
-        if not thinking:
-            # Chat templates with a thinking mode, such as Qwen3's, read this flag. Others ignore it.
+        if not thinking or thinking_budget == 0:
+            # Chat templates with a thinking mode, such as Qwen3's, read this flag. Others ignore it. A budget of 0
+            # needs it too, because Basalt reads a budget of 0 as no limit.
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        else:
+        if thinking:
             if thinking_budget is not None:
                 # The server ends the thinking block after this many tokens, so the reply still has room for an
-                # answer. Builds without this feature ignore both fields.
+                # answer. -1 is sent too: without the field, a server applies its own configured budget. Builds
+                # without this feature ignore both fields.
                 payload["reasoning_budget_tokens"] = thinking_budget
-                payload["reasoning_budget_message"] = f"\n\n{THINKING_BUDGET_MESSAGE}\n"
-            if reasoning_effort is not None:
+                if thinking_budget > 0:
+                    payload["reasoning_budget_message"] = f"\n\n{THINKING_BUDGET_MESSAGE}\n"
+            if reasoning_effort is not None and thinking_budget != 0:
                 # The server passes the level to chat templates that read it, such as Qwen3.8's.
                 payload["reasoning_effort"] = reasoning_effort
         # Servers such as Basalt keep a conversation on one slot by this header, so its cached context is reused.

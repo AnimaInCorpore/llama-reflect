@@ -1,15 +1,19 @@
 """Critics that look for the reasons a plan will fail, and for a simpler one, before its first file change."""
 
-from .reflection import BOOKWORM, BOOKWORM_FOCUS, BREVITY_RULE, GOAL_RULE, HONESTY_RULE, Role
+from .reflection import BOOKWORM, BOOKWORM_FOCUS, BREVITY_RULE, GOAL_RULE, HINT_RULE, HONESTY_RULE, Role
 
 
+# What a critic is given instead of the conversation.
+_GIVEN = (
+    "The main branch has a plan for the user's request and is about to make its first file change. You get the "
+    "request, what the main branch said, its latest actions, and that change, not the whole conversation. "
+)
 CHALLENGE_PROMPT = (
-    "You are a read-only critic. The main branch has a plan for the user's request and is about to make its "
-    "first file change, which ends the conversation. Assume that the plan will fail and find out why. Look for "
+    "You are a read-only critic. " + _GIVEN + "Assume that the plan will fail and find out why. Look for "
     "evidence with read_file or grep_search before you answer, such as a requirement, a caller, a test, or a "
     "setting that the plan does not account for. Do not assume anything that no tool result shows. Object to "
     "the plan, not to the task. Assuming failure is a way to search, not a verdict: if the evidence shows no "
-    "reason that the plan fails, leave objection empty. " + GOAL_RULE + " " + HONESTY_RULE
+    "reason that the plan fails, leave objection empty. " + HINT_RULE + " " + GOAL_RULE + " " + HONESTY_RULE
 )
 ANSWER_PROMPT = (
     "Name the one most likely reason that the plan fails. In objection, state it. In evidence, give the tool "
@@ -21,34 +25,31 @@ LIKELIHOODS = ("high", "medium", "low")
 # The simplifier does not object. It steps back to the goal at the highest level of abstraction and derives the
 # simplest strategy from there, without starting from the steps of the current plan.
 SIMPLIFY_PROMPT = (
-    "You are a read-only critic. The main branch has a plan for the user's request and is about to make its "
-    "first file change, which ends the conversation. Step back from the details. First restate the goal at the "
+    "You are a read-only critic. " + _GIVEN + "Step back from the details. First restate the goal at the "
     "highest level of abstraction: what must be true when the task is done, in a sentence or two, without the "
     "steps of the current plan. Then derive the simplest strategy that reaches that goal from the workspace as "
     "it is, such as fewer steps or files, a function, tool, or library that is already available in the "
     "workspace or on this system and does part of the work, or a more direct route. Do not propose a new "
     "dependency. Look for evidence with read_file or grep_search before you answer. The "
     "simpler strategy must keep every requirement of the request and of any spec or tests in the workspace. If "
-    "the current plan already follows that strategy or is about as simple, say so. " + GOAL_RULE + " "
-    + HONESTY_RULE
+    "the current plan already follows that strategy or is about as simple, say so. " + HINT_RULE + " " + GOAL_RULE
+    + " " + HONESTY_RULE
 )
 SIMPLIFY_ANSWER_PROMPT = (
     "In goal, restate what must be true when the task is done, without any steps. In simpler_plan, give the "
     "simplest strategy that reaches the goal as a few steps. Leave it empty if the current plan already follows "
     "it or is about as simple. In relies_on, name the existing files, functions, or tools in the workspace that "
-    "the strategy depends on, or none. In why_simpler, say what it saves compared with the current plan. In "
-    "requirements, list every requirement of the request and of any spec or tests, and how the strategy keeps "
-    "it. " + BREVITY_RULE
+    "the strategy depends on, or none. In requirements, list every requirement of the request and of any spec "
+    "or tests, and how the strategy keeps it. " + BREVITY_RULE
 )
 # The goal comes first, so the model abstracts before it proposes.
-SIMPLIFY_FIELDS = ("goal", "simpler_plan", "relies_on", "why_simpler", "requirements")
+SIMPLIFY_FIELDS = ("goal", "simpler_plan", "relies_on", "requirements")
 SIMPLIFIER = Role("Simpler plan", "challenge",
                   "Restate the goal at the highest level of abstraction and find a clearly simpler strategy that "
-                  "reaches it and keeps every requirement.",
-                  tools=True, brief=False)
-# Requests for one challenge: the critics and the simplifier, their verifiers, the moderator's rulings and checks,
-# and the main branch's answers. They do not count toward --max-turns, which would leave the task too few
-# requests. A request beyond this stops that step, and the rest goes on.
+                  "reaches it and keeps every requirement.")
+# Requests for one challenge: the critics and the simplifier, their verifiers, and the moderator's rulings. They do
+# not count toward --max-turns, which would leave the task too few requests. A request beyond this stops that step,
+# and the rest goes on.
 REQUESTS = 50
 # The tools whose first call in a task starts the challenge. Changes made through Bash are not caught.
 EDIT_TOOLS = {"write_file", "edit_file"}
@@ -61,33 +62,28 @@ SMALL_EDIT_CHARS = 200
 CRITICS = (
     Role("Requirements", "challenge",
          "Compare the plan with the user's request and with any spec, tests, or documentation in the workspace. "
-         "Find a requirement that the plan misses, misreads, or breaks.",
-         tools=True, brief=False),
+         "Find a requirement that the plan misses, misreads, or breaks."),
     Role("Environment", "challenge",
          "Check what the plan assumes about its environment: the files and modules it expects, the interpreter "
          "and tool versions, paths, configuration, and the platform. Find the assumption most likely to be "
-         "wrong.",
-         tools=True, brief=False),
+         "wrong."),
     Role("Edge cases", "challenge",
          "Find an input, a state, or a caller of the changed code for which the planned change gives a wrong "
          "result or breaks behavior that works today.",
-         tools=True, brief=False, temperature=0.3),
+         temperature=0.3),
     Role("Security", "challenge",
          "Check whether the planned change opens a security hole: input that gets executed or evaluated, a "
          "shell command, query, or path built from input, a path that can leave its folder, a secret in code or "
          "logs, a weakened check or permission, or code that is downloaded and run. Name the hole and the input "
-         "that reaches it.",
-         tools=True, brief=False),
+         "that reaches it."),
     Role(BOOKWORM, "challenge",
          BOOKWORM_FOCUS + " Find a rule, an earlier decision, or a recorded dead end that the planned change breaks "
-         "or repeats.",
-         tools=True, brief=False),
+         "or repeats."),
     Role("Quality", "challenge",
          "Check whether the planned change keeps the code easy to keep correct: it follows the project's "
          "existing conventions and structure, reuses what exists instead of duplicating it, leaves no dead code, "
          "debug output, or scratch files, and keeps the tests that cover the changed code working. Name a "
-         "problem of that kind, not a matter of taste.",
-         tools=True, brief=False),
+         "problem of that kind, not a matter of taste."),
 )
 
 
@@ -164,8 +160,8 @@ def simplification_claim(answer):
 
 def format_simplification(answer):
     """Turn a structured simplifier answer into one line for the main branch."""
-    parts = [f"Goal: {_field(answer, 'goal')}", f"Simpler strategy: {simplification_of(answer)}"]
-    for field, label in (("relies_on", "Relies on"), ("why_simpler", "Saves"), ("requirements", "Keeps")):
+    parts = [f"Simpler strategy: {simplification_of(answer)}"]
+    for field, label in (("relies_on", "Relies on"), ("requirements", "Keeps")):
         value = _field(answer, field)
         if value:
             parts.append(f"{label}: {value}")
