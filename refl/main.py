@@ -392,7 +392,8 @@ def main(argv=None):
     parser.add_argument("prompt", nargs="?", help="one task or slash command (omit for interactive mode)")
     parser.add_argument("--url", default=os.environ.get("LLAMA_BASE_URL", "http://localhost:8080"),
                         help="llama-server base URL (default: http://localhost:8080)")
-    parser.add_argument("--model", help="model ID (default: first ID from /v1/models)")
+    parser.add_argument("--model", default=os.environ.get("LLAMA_MODEL"),
+                        help="model ID (default: LLAMA_MODEL or first ID from /v1/models)")
     parser.add_argument("--fork-model", metavar="ID",
                         help="model ID for critics, verifiers, reviewers, and the moderator, on a server that serves "
                              "several models, such as llama-server in router mode (default: --model)")

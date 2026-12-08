@@ -20,6 +20,23 @@ _NO_SERVER = "http://127.0.0.1:9"
 
 
 class MainTest(unittest.TestCase):
+    def test_user_model_and_endpoint_defaults_can_be_overridden(self):
+        seen = []
+
+        async def run(args):
+            seen.append((args.url, args.model, args.fork_model))
+
+        with mock.patch("refl.main._run", run), mock.patch.dict(os.environ, {
+                "LLAMA_BASE_URL": "http://127.0.0.1:8091", "LLAMA_MODEL": "qwen4-35b-a3b"}):
+            self.assertEqual(main(["hi"]), 0)
+            self.assertEqual(main(["hi", "--url", "http://localhost:9000", "--model", "other"]), 0)
+        self.assertEqual(seen, [("http://127.0.0.1:8091", "qwen4-35b-a3b", None),
+                                ("http://localhost:9000", "other", None)])
+        with mock.patch("refl.main._run", run), mock.patch.dict(os.environ):
+            os.environ.pop("LLAMA_MODEL", None)
+            self.assertEqual(main(["hi"]), 0)
+        self.assertIsNone(seen[-1][1])
+
     def test_total_request_budget_is_configurable_and_positive(self):
         seen = []
 

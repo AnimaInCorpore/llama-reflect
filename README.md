@@ -105,7 +105,7 @@ Omit the prompt for an interactive session, and type `/exit` or send EOF to quit
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--url URL` | `LLAMA_BASE_URL` or `http://localhost:8080` | `llama-server` base URL |
-| `--model ID` | First ID from `/v1/models` | Model to request |
+| `--model ID` | `LLAMA_MODEL` or first ID from `/v1/models` | Model to request |
 | `--fork-model ID` | `--model` | Model for critics, verifiers, reviewers, and the moderator, on a server that serves several models, such as `llama-server` in router mode |
 | `--workspace DIR` | Current directory | Project root for tools, sessions, and skills |
 | `--resume SESSION_ID` | | Continue a saved conversation in a new session |
