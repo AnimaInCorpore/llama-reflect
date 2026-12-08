@@ -123,6 +123,39 @@ def _strings(value):
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else None
 
 
+def _refusal(detail, what, fallback="", status=None):
+    """The error for a server's "error" object: a context error if it names the tokens, else `what` and its message."""
+    if isinstance(detail, dict):
+        tokens, n_ctx = detail.get("n_prompt_tokens"), detail.get("n_ctx")
+        if detail.get("type") == "exceed_context_size_error" and isinstance(tokens, int) and isinstance(n_ctx, int):
+            return ContextLimitError(tokens, n_ctx)
+        detail = detail.get("message")
+        match = _BASALT_CONTEXT_ERROR.search(detail) if isinstance(detail, str) else None
+        if match:
+            tokens, reply_tokens, n_ctx = map(int, match.groups())
+            return ContextLimitError(tokens, n_ctx, reply_tokens=reply_tokens)
+    error = ServerError(f"{what}: {detail or fallback}")
+    error.status = status
+    return error
+
+
+def _streamed(events, path):
+    """The response of a streamed reply, or the error that ended it.
+
+    Once a reply streams, its status is 200, so llama-server and Basalt report a failure as an event with an
+    "error" object, such as a tool call that the server could not parse. Read as an ordinary event, it carried
+    no text, and the half-finished reply before it was taken for the whole one. A stream that ends without a
+    finish reason was cut off the same way, by a server that went away.
+    """
+    for event in events:
+        if isinstance(event, dict) and event.get("error") is not None:
+            raise _refusal(event["error"], f"{path} failed while its reply streamed", "no reason given")
+    data = _assemble(events)
+    if data["choices"][0]["finish_reason"] is None:
+        raise ServerError(f"{path} ended its streamed reply before the reply was complete")
+    return data
+
+
 class LlamaClient:
     def __init__(self, http):
         self.http = http
@@ -136,26 +169,14 @@ class LlamaClient:
         except TransportError as error:
             raise ServerError(f"Could not reach llama-server at {self.http.base_url}: {error}") from error
         if response.events is not None:
-            return _assemble(response.events)
+            return _streamed(response.events, path)
         try:
             data = response.json()
         except ValueError:
             data = None
         if not response.is_success:
-            detail = data.get("error") if isinstance(data, dict) else None
-            if isinstance(detail, dict):
-                tokens, n_ctx = detail.get("n_prompt_tokens"), detail.get("n_ctx")
-                if (detail.get("type") == "exceed_context_size_error" and isinstance(tokens, int)
-                        and isinstance(n_ctx, int)):
-                    raise ContextLimitError(tokens, n_ctx)
-                detail = detail.get("message")
-                match = _BASALT_CONTEXT_ERROR.search(detail) if isinstance(detail, str) else None
-                if match:
-                    tokens, reply_tokens, n_ctx = map(int, match.groups())
-                    raise ContextLimitError(tokens, n_ctx, reply_tokens=reply_tokens)
-            error = ServerError(f"{path} returned HTTP {response.status}: {detail or response.reason}")
-            error.status = response.status
-            raise error
+            raise _refusal(data.get("error") if isinstance(data, dict) else None,
+                           f"{path} returned HTTP {response.status}", response.reason, response.status)
         return data
 
     async def check_health(self):

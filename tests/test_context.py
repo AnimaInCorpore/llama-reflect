@@ -157,6 +157,21 @@ class CompactionTest(unittest.TestCase):
         self.assertIn("Earlier steps, one line each:\n- read_file big.txt -> 1: x", summary)
         self.assertIn("Context: no summary from the model: boom", events)
 
+    def test_step_lines_follow_the_lines_of_an_earlier_compaction(self):
+        (self.root / "wide.txt").write_text("y" * 3000 + "\n", encoding="utf-8")
+        replies = [call("read_file", path="big.txt"), text("First done."), ServerError("boom"),
+                   call("read_file", path="wide.txt"), text("Second done."), ServerError("boom"), text("Done.")]
+        engine, server, _ = self.engine(replies, context_size=None)
+        for request in ("First task.", "Second task."):
+            asyncio.run(engine.respond(request))
+            asyncio.run(engine.compact())
+        asyncio.run(engine.respond("Third task."))
+        summary = server.requests[-1]["messages"][1]["content"]
+        # The header, the requests, and the heading of the lines are written once, not once per compaction.
+        for once in (SUMMARY_HEADER, "The user asked, in order:", "1. First task.", "Earlier steps, one line each:"):
+            self.assertEqual(summary.count(once), 1, once)
+        self.assertLess(summary.index("- read_file big.txt"), summary.index("- read_file wide.txt"))
+
     def test_without_compaction_the_conversation_stays_whole(self):
         replies = [call("read_file", path="big.txt"), call("read_file", path="big.txt"), text("Done.")]
         engine, server, _ = make_engine(self.root, replies, forks=False, context_size=2000, tokens=[1000, 1500, 1600])
@@ -277,6 +292,20 @@ class LessonTest(unittest.TestCase):
             # A verifier checks one claim against the files, so it gets nothing else.
             if not request["system"].startswith(("Compare the exact claim", "You are Reflect's read-only verifier")):
                 self.assertIn(f"- {lesson}", request["system"])
+
+    def test_a_lessons_file_in_another_encoding_still_takes_a_lesson(self):
+        # An editor on Windows may save the file as cp1252, which is not valid UTF-8.
+        path = self.root / ".refl" / "lessons" / "lessons.md"
+        path.parent.mkdir(parents=True)
+        kept = "# Lessons\n\n- 2026-12-01: Prüfe die Größe.\n".encode("cp1252")
+        path.write_bytes(kept)
+        engine, _, events = make_engine(self.root, [], forks=False, learn=True)
+        self.assertEqual(engine.remember("Indent with tabs."), {"output": "Kept in .refl/lessons/lessons.md."})
+        self.assertIn("Lesson learned: Indent with tabs.", events)
+        # On Windows the file gets that system's line ends.
+        written = path.read_bytes().replace(b"\r\n", b"\n")
+        self.assertTrue(written.startswith(kept))
+        self.assertTrue(written.endswith(b": Indent with tabs.\n"))
 
     def test_without_lessons_there_is_no_tool_and_no_file(self):
         engine, server, _ = make_engine(self.root, [text("Done.")], forks=False)

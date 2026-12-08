@@ -44,13 +44,15 @@ def add(root, lesson):
         return False
     path = root / LESSONS_PATH
     ensure_git_ignored(path.parent)
+    # The user edits this file, and an editor may save it in another encoding, such as cp1252 on Windows. Bytes
+    # that are not UTF-8 are written back as they were, so that a new lesson neither fails nor changes old ones.
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
     except FileNotFoundError:
         text = _HEADER
     if not text.endswith("\n"):
         text += "\n"
-    path.write_text(f"{text}- {date.today().isoformat()}: {lesson}\n", encoding="utf-8")
+    path.write_text(f"{text}- {date.today().isoformat()}: {lesson}\n", encoding="utf-8", errors="surrogateescape")
     return True
 
 

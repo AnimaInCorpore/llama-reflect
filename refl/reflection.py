@@ -5,7 +5,7 @@ from collections import deque
 from dataclasses import dataclass
 
 
-# Every reflector gets this rule: reviewers, plan-challenge critics, the simplifier, and the rebuttals.
+# Every reflector gets this rule: reviewers, mentors, plan-challenge critics, and the simplifier.
 HONESTY_RULE = (
     "Be honest about your opinion. State only what the evidence shows, and say how sure you are. Do not invent "
     "a problem or an idea to fill your role: if the evidence supports none, say so and leave the answer empty. "

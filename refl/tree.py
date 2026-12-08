@@ -47,6 +47,9 @@ class ConversationTree:
         if not re.fullmatch(r"\d{8}T\d{12}Z-[0-9a-f]{32}", session_id):
             raise ValueError("Expected a session ID printed by refl")
         path = directory / f"{session_id}.json"
+        if not path.is_file():
+            raise ValueError(f"No session {session_id} in {directory}. A session is saved in its workspace, so "
+                             f"start refl there or pass --workspace.")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if data["version"] != 1:
@@ -62,7 +65,7 @@ class ConversationTree:
             compactions = data.get("compactions", [])
             for entry in compactions:
                 if not (all(type(entry[key]) is int and 0 < entry[key] < len(nodes) for key in ("at", "keep"))
-                        and isinstance(entry["summary"], str)):
+                        and isinstance(entry["summary"], str) and isinstance(entry.get("body", ""), str)):
                     raise ValueError("Invalid compaction")
             for index, node in enumerate(nodes):
                 parent = node.parent_id
@@ -115,9 +118,10 @@ class ConversationTree:
         return next((entry for entry in reversed(self.compactions)
                      if entry["at"] in ids and entry["keep"] in ids), None)
 
-    def compact(self, keep, summary):
-        """Let `summary` stand for the messages before node `keep`, from the current head on."""
-        self.compactions.append({"at": self.head, "keep": keep, "summary": summary})
+    def compact(self, keep, summary, body=""):
+        """Let `summary` stand for the messages before node `keep`, from the current head on. `body` is its part
+        that sums up the steps, without the header, the requests, and the files, for a later compaction to keep."""
+        self.compactions.append({"at": self.head, "keep": keep, "summary": summary, "body": body})
 
     def view(self, leaf, *, note=""):
         """The nodes to send for the path down to `leaf`, as (message, branch type). After a compaction, the system

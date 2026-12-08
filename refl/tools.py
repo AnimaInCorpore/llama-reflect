@@ -149,6 +149,17 @@ def _bash_path(requested):
     return next((str(path) for path in candidates if path.is_file()), None)
 
 
+def _new_file_mode():
+    """The permissions a new file gets from the user's file mode mask, which can only be read by setting it."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+# Read once at import, before any thread starts, because os.umask changes the mask of the whole process.
+_NEW_FILE_MODE = _new_file_mode()
+
+
 def _replace_file(path, content, expected=None):
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
@@ -156,6 +167,10 @@ def _replace_file(path, content, expected=None):
         mode = None
     if os.name == "nt" and mode is not None and not mode & stat.S_IWRITE:
         raise PermissionError(f"File is read-only: {path}")
+    if mode is None and os.name != "nt":
+        # The temporary file below is readable by its owner only. Without this, every file that write_file
+        # created on Linux and macOS had mode 0600 instead of the 0644 that the shell and editors give.
+        mode = _NEW_FILE_MODE
 
     temporary = None
     try:

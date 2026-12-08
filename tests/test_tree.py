@@ -43,6 +43,14 @@ class TreeTest(unittest.TestCase):
         ConversationTree(self.sessions, "system")
         self.assertEqual((self.sessions / ".gitignore").read_text(encoding="utf-8"), "custom\n")
 
+    def test_resuming_a_session_that_is_not_here_says_where_sessions_are(self):
+        tree = ConversationTree(self.sessions, "system")
+        tree.save()
+        missing = "20260101T000000000000Z-" + "0" * 32
+        with self.assertRaisesRegex(ValueError, f"^No session {missing} in .*pass --workspace\\.$"):
+            ConversationTree(self.sessions, "system", resume=missing)
+        self.assertEqual(ConversationTree(self.sessions, "system", resume=tree.path.stem).head, tree.head)
+
 
 if __name__ == "__main__":
     unittest.main()

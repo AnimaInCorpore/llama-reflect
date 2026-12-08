@@ -234,6 +234,31 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(ContextLimitError):
             serve(handler, lambda client: client.complete("qwen", [], [], 16, on_text=lambda kind, text: None))
 
+    def test_a_reply_that_fails_while_it_streams_is_an_error_and_not_the_reply(self):
+        def piece(content, finish=None):
+            return {"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": finish}]}
+
+        def complete(*events):
+            stream = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+            return serve(lambda request: (200, stream, "text/event-stream"),
+                         lambda client: client.complete("qwen", [], [], 16, on_text=lambda kind, text: None))
+
+        # After the first piece the status is already sent, so llama-server and Basalt report a failure as an event.
+        failed = {"error": {"code": 500, "message": "Failed to parse input at pos 12", "type": "server_error"}}
+        with self.assertRaisesRegex(
+                ServerError, "^/v1/chat/completions failed while its reply streamed: Failed to parse input at pos 12$"):
+            complete(piece("Half"), failed)
+        too_long = {"error": {"type": "exceed_context_size_error", "n_prompt_tokens": 900, "n_ctx": 512,
+                              "message": "too long"}}
+        with self.assertRaises(ContextLimitError) as raised:
+            complete(piece("Half"), too_long)
+        self.assertEqual((raised.exception.tokens, raised.exception.n_ctx), (900, 512))
+        # A stream that just stops has no finish reason.
+        with self.assertRaisesRegex(ServerError, "ended its streamed reply before the reply was complete$"):
+            complete(piece("Half"))
+        message, _ = complete(piece("Half"), piece(" and half.", "stop"))
+        self.assertEqual(message["content"], "Half and half.")
+
     def test_thinking_settings_are_sent_only_with_thinking(self):
         payloads = []
 

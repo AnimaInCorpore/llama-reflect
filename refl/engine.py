@@ -139,6 +139,8 @@ _KEPT_CHARS = 24_000
 _WORTH_COMPACTING = 2000
 _FALLBACK_CHARS = 8000
 _QUOTED_REQUEST = 4000
+# The heading of those lines.
+_STEP_LINES = "Earlier steps, one line each:"
 # A note to the main branch when few requests of the turn remain. In a history benchmark run, the model passed the
 # tests at request 24 of 40, then documented, reread files, and started on a similar problem nobody had asked
 # about, and the turn ended at the limit without an answer. The model never saw how many requests it had left.
@@ -875,13 +877,16 @@ class Engine:
         if not isinstance(summary, str) or not summary.strip():
             lines = latest(step_lines([message for message in messages[done:start] if not _is_request(message)],
                                       _call_summary), _FALLBACK_CHARS)
-            earlier = previous["summary"] if previous else ""
-            summary = "\n".join([earlier, "Earlier steps, one line each:", *lines]).strip()
+            # Only what the earlier summary says about the steps stays. Its header, requests, and files are
+            # written anew below, and kept whole they came twice, once more with every such compaction.
+            earlier = (previous.get("body") or previous["summary"]) if previous else ""
+            heading = [] if _STEP_LINES in earlier else [_STEP_LINES]
+            summary = "\n".join([earlier, *heading, *lines]).strip()
         files = _changed_files(messages[1:start])
         parts = [f"{SUMMARY_HEADER} (Reflect compacted the conversation to save context)",
                  _requests(messages[1:start]), summary.strip(),
                  "Files written or edited: " + ", ".join(files) if files else ""]
-        self.tree.compact(path[start], "\n\n".join(part for part in parts if part))
+        self.tree.compact(path[start], "\n\n".join(part for part in parts if part), summary.strip())
         self.shortened, self.main_tokens, self.context_warnings = 1, None, 0
         if self.learn:
             self.main_lessons = lessons.prompt(self.workspace.root)

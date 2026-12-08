@@ -167,8 +167,7 @@ async def _fork_setup(server, model, args, properties):
     except ServerError as error:
         _status(f"Fork model properties unavailable ({error})")
         return fork_model, ServerProperties()
-    size, main_size = fork_properties.context_size, properties.context_size
-    if size:
+    if size := fork_properties.context_size:
         _status(f"Fork model context: {size:,} tokens per slot")
     if properties.vision and not fork_properties.vision:
         _status("The fork model has no image input, so the forks cannot look at images.")

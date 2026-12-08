@@ -1,6 +1,8 @@
 import base64
 import json
+import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -141,6 +143,18 @@ class EditFileTest(unittest.TestCase):
     def test_line_numbers_from_read_file(self):
         with self.assertRaisesRegex(ValueError, "Leave out the line numbers"):
             self.tools.edit_file("app.py", "8: def b():\n9:     return 2", "def b():\n    return 3")
+
+    @unittest.skipIf(os.name == "nt", "Windows has no file mode mask")
+    def test_a_new_file_gets_the_usual_permissions_and_a_changed_file_keeps_its_own(self):
+        mask = os.umask(0)
+        os.umask(mask)
+        self.tools.write_file("new.py", "a = 1\n")
+        # Not the 0600 of the temporary file that the content is written to first.
+        self.assertEqual(stat.S_IMODE((self.root / "new.py").stat().st_mode), 0o666 & ~mask)
+        self.path.chmod(0o750)
+        self.tools.write_file("app.py", "b = 2\n")
+        self.tools.edit_file("app.py", "b = 2", "b = 3")
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o750)
 
 
 _WHICH = shutil.which
